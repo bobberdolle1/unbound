@@ -299,6 +299,8 @@ func (e *LinuxRuntime) Deactivate(ctx context.Context) error {
 				return fmt.Errorf("owned nfqws2 PID %d did not exit", active.pid)
 			}
 		}
+	}
+	if active.processStarted {
 		alive, err := e.processAlive(active.pid)
 		if err != nil {
 			return fmt.Errorf("audit owned nfqws2 PID %d after teardown: %w", active.pid, err)
@@ -307,11 +309,10 @@ func (e *LinuxRuntime) Deactivate(ctx context.Context) error {
 			return fmt.Errorf("owned nfqws2 PID %d remains alive after teardown", active.pid)
 		}
 	}
-	if active.ruleInstalled && !active.ruleRemoved {
-		if err := e.deleteRule(context.WithoutCancel(ctx), active.mode, active.spec); err != nil {
+	if active.ruleInstalled {
+		if err := e.deleteRule(context.WithoutCancel(ctx), active); err != nil {
 			return fmt.Errorf("delete exact owned NFQUEUE rule: %w", err)
 		}
-		active.ruleRemoved = true
 	}
 	e.mu.Lock()
 	if e.active == active {
@@ -537,26 +538,26 @@ func (e *LinuxRuntime) verifyRule(ctx context.Context, mode string, spec LinuxNF
 	return nil
 }
 
-func (e *LinuxRuntime) deleteRule(ctx context.Context, mode string, spec LinuxNFQueueSpec) error {
-	if mode == "nft" {
-		out, err := e.runner.run(ctx, "nft", "delete", "table", spec.nftFamily(), spec.Table)
-		if err != nil {
-			return fmt.Errorf("nft delete owned table: %s: %w", strings.TrimSpace(out), err)
+func (e *LinuxRuntime) deleteRule(ctx context.Context, active *linuxCandidate) error {
+	spec := active.spec
+	// A successful delete and a successful audit are separate facts. If the
+	// audit fails, retry the read, never a second delete against a reused name.
+	if !active.ruleRemoved {
+		if active.mode == "nft" {
+			out, err := e.runner.run(ctx, "nft", "delete", "table", spec.nftFamily(), spec.Table)
+			if err != nil {
+				return fmt.Errorf("nft delete owned table: %s: %w", strings.TrimSpace(out), err)
+			}
+		} else {
+			parts := spec.iptablesArgs("-D")
+			out, err := e.runner.run(ctx, parts[0], parts[1:]...)
+			if err != nil {
+				return fmt.Errorf("iptables delete owned rule: %s: %w", strings.TrimSpace(out), err)
+			}
 		}
-		if err := e.ownedRuleAbsent(ctx, mode, spec); err != nil {
-			return fmt.Errorf("audit nft ruleset after owned delete: %w", err)
-		}
-		return nil
+		active.ruleRemoved = true
 	}
-	parts := spec.iptablesArgs("-D")
-	out, err := e.runner.run(ctx, parts[0], parts[1:]...)
-	if err != nil {
-		return fmt.Errorf("iptables delete owned rule: %s", strings.TrimSpace(out))
-	}
-	if err := e.iptablesRuleAbsent(ctx, spec); err != nil {
-		return err
-	}
-	return nil
+	return e.ownedRuleAbsent(ctx, active.mode, spec)
 }
 
 func (e *LinuxRuntime) ownedRuleAbsent(ctx context.Context, mode string, spec LinuxNFQueueSpec) error {

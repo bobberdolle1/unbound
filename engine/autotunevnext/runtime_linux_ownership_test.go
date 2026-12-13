@@ -128,6 +128,28 @@ func TestLinuxDeactivateRetainsOwnershipUntilProcessAndRuleAreGone(t *testing.T)
 	}
 }
 
+func TestLinuxDeactivateRetriesProcessAuditWithoutSignallingAgain(t *testing.T) {
+	rt := testLinuxRuntime(t, &linuxRunnerStub{})
+	rt.active = closedLinuxCandidate(ownedLinuxSpec())
+	rt.active.ruleInstalled = false
+	signals := 0
+	rt.killGroup = func(int, syscall.Signal) error { signals++; return nil }
+	auditErr := errors.New("process audit unavailable")
+	rt.processAlive = func(int) (bool, error) { return false, auditErr }
+	for range 2 {
+		if err := rt.Deactivate(context.Background()); !errors.Is(err, auditErr) {
+			t.Fatalf("unverified process exit: %v", err)
+		}
+	}
+	rt.processAlive = func(int) (bool, error) { return false, nil }
+	if err := rt.Deactivate(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if signals != 1 {
+		t.Fatalf("sent %d signals, want one", signals)
+	}
+}
+
 func TestLinuxVerifyRestoredFailsForResidualOwnedRule(t *testing.T) {
 	runner := &linuxRunnerStub{paths: map[string]bool{}}
 	runner.runFn = func(_ string, args []string) (string, error) {
@@ -262,7 +284,7 @@ func TestLinuxRuleDeletionRequiresFactualAbsence(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			runner := &linuxRunnerStub{paths: map[string]bool{}, runFn: tc.runFn}
 			runtime := testLinuxRuntime(t, runner)
-			err := runtime.deleteRule(context.Background(), tc.mode, spec)
+			err := runtime.deleteRule(context.Background(), &linuxCandidate{mode: tc.mode, spec: spec})
 			if (err != nil) != tc.wantErr {
 				t.Fatalf("err=%v", err)
 			}
