@@ -11,11 +11,14 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
+
+	"unbound/engine/internal/configdir"
 )
 
 // tpwsPort is the local SOCKS5 listener port.
@@ -25,10 +28,16 @@ const tpwsPort = "9888"
 type macProfile struct {
 	// Args are passed to tpws. Do NOT include --port; Start adds it.
 	Args []string
+	// Only the HTTP(S) rules use hostname selectors. Non-web protocols
+	// on dedicated ports may not carry an HTTP Host or TLS SNI.
+	WebLists []string
 }
+
+var macWebLists = []string{"youtube.txt", "youtubeGV.txt", "discord.txt", "telegram.txt", "other.txt"}
 
 var macBuiltinProfiles = map[string]macProfile{
 	"Ultimate Bypass (Multi-Strategy)": {
+		WebLists: macWebLists,
 		Args: []string{
 			"--bind-addr=127.0.0.1",
 			"--filter-tcp=80",
@@ -42,6 +51,7 @@ var macBuiltinProfiles = map[string]macProfile{
 		},
 	},
 	"Discord TCP Bypass (Web / Gateway)": {
+		WebLists: []string{"discord.txt"},
 		Args: []string{
 			"--bind-addr=127.0.0.1",
 			"--filter-tcp=443",
@@ -55,6 +65,7 @@ var macBuiltinProfiles = map[string]macProfile{
 		},
 	},
 	"YouTube QUIC Aggressive": {
+		WebLists: []string{"youtube.txt", "youtubeGV.txt"},
 		Args: []string{
 			"--bind-addr=127.0.0.1",
 			"--filter-tcp=80",
@@ -68,6 +79,7 @@ var macBuiltinProfiles = map[string]macProfile{
 		},
 	},
 	"Telegram API Bypass": {
+		WebLists: []string{"telegram.txt"},
 		Args: []string{
 			"--bind-addr=127.0.0.1",
 			"--filter-tcp=443",
@@ -80,6 +92,7 @@ var macBuiltinProfiles = map[string]macProfile{
 		},
 	},
 	"Standard HTTPS/QUIC": {
+		WebLists: macWebLists,
 		Args: []string{
 			"--bind-addr=127.0.0.1",
 			"--filter-tcp=443",
@@ -88,6 +101,7 @@ var macBuiltinProfiles = map[string]macProfile{
 		},
 	},
 	"HTTP + HTTPS Split": {
+		WebLists: macWebLists,
 		Args: []string{
 			"--bind-addr=127.0.0.1",
 			"--filter-tcp=80",
@@ -99,6 +113,41 @@ var macBuiltinProfiles = map[string]macProfile{
 			"--disorder",
 		},
 	},
+}
+
+func (p macProfile) socksArgs(port string) ([]string, error) {
+	args := []string{"--socks", "--port=" + port}
+	if len(p.WebLists) == 0 {
+		return append(args, p.Args...), nil
+	}
+	dir, err := configdir.GetListsDir()
+	if err != nil {
+		return nil, err
+	}
+	lists := make([]string, 0, len(p.WebLists))
+	for _, name := range p.WebLists {
+		path := filepath.Join(dir, name)
+		info, err := os.Lstat(path)
+		if err != nil {
+			return nil, err
+		}
+		if !info.Mode().IsRegular() {
+			return nil, fmt.Errorf("invalid tpws hostlist: %s", name)
+		}
+		if info.Size() > 0 {
+			lists = append(lists, "--hostlist="+path)
+		}
+	}
+	if len(lists) == 0 {
+		return nil, errors.New("tpws: все списки доменов профиля пусты")
+	}
+	for _, arg := range p.Args {
+		args = append(args, arg)
+		if arg == "--filter-tcp=80" || arg == "--filter-tcp=443" {
+			args = append(args, lists...)
+		}
+	}
+	return args, nil
 }
 
 // macProfileOrder keeps the UI dropdown stable; ranging over the map would
@@ -561,8 +610,11 @@ func (e *ZapretMacOSProvider) Start(ctx context.Context, profileName string) err
 
 	e.setStatusLocked(StatusStarting)
 
-	// tpws args: run in SOCKS5 proxy mode on tpwsPort, then DPI desync flags.
-	args := append([]string{"--socks", "--port=" + tpwsPort}, profile.Args...)
+	args, err := profile.socksArgs(tpwsPort)
+	if err != nil {
+		e.setStatusLocked(StatusError)
+		return fmt.Errorf("prepare tpws hostlists: %w", err)
+	}
 
 	e.addLogLocked(fmt.Sprintf("[%s] Запускаем tpws (SOCKS5), профиль: %s", e.Name(), profileName))
 	e.addLogLocked(fmt.Sprintf("  Команда: tpws %s", strings.Join(args, " ")))

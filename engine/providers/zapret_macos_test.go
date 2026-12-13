@@ -10,6 +10,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"unbound/engine/internal/configdir"
 )
 
 // TestMacOSProviderNoSudoersOrNOPASSWD is a regression test ensuring the
@@ -78,6 +80,51 @@ func TestMacOSProfilesHaveDPIArgs(t *testing.T) {
 		if !hasDPI {
 			t.Errorf("profile %q has no desync args — would run tpws as a plain proxy with no DPI bypass", name)
 		}
+	}
+}
+
+func TestMacOSWebRulesUseManagedListsWithoutChangingOtherPorts(t *testing.T) {
+	restore := configdir.SetForTest(t.TempDir())
+	defer restore()
+	dir, err := configdir.GetListsDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range macWebLists {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("target.example\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for name, profile := range macBuiltinProfiles {
+		args, err := profile.socksArgs("9888")
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		for _, rule := range strings.Split(strings.Join(args, "\n"), "\n--new\n") {
+			web := strings.Contains(rule, "--filter-tcp=80\n") || strings.Contains(rule, "--filter-tcp=443\n")
+			if web != strings.Contains(rule, "--hostlist="+dir+string(os.PathSeparator)) {
+				t.Errorf("%s unexpectedly scoped or unscoped: %s", name, rule)
+			}
+			if web && strings.HasPrefix(name, "YouTube") && !strings.Contains(rule, "youtubeGV.txt") {
+				t.Errorf("missing media list: %s", rule)
+			}
+		}
+	}
+	if err := os.Truncate(filepath.Join(dir, "discord.txt"), 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := macBuiltinProfiles["Discord TCP Bypass (Web / Gateway)"].socksArgs("9888"); err == nil {
+		t.Fatal("empty list must not apply the Discord profile to unrelated HTTPS traffic")
+	}
+	if err := os.Remove(filepath.Join(dir, "youtube.txt")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := macBuiltinProfiles["Ultimate Bypass (Multi-Strategy)"].socksArgs("9888"); err == nil {
+		t.Fatal("missing lists must not fall back to processing all web traffic")
+	}
+	custom := macProfile{Args: []string{"--bind-addr=127.0.0.1", "--filter-tcp=443", "--split-pos=1"}}
+	if args, err := custom.socksArgs("9888"); err != nil || strings.Contains(strings.Join(args, " "), "--hostlist=") {
+		t.Fatalf("unexpected change to custom profile: %v %v", args, err)
 	}
 }
 
