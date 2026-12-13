@@ -30,9 +30,11 @@ function Stop-Tree([Diagnostics.Process]$Process) {
     & "$env:SystemRoot\System32\taskkill.exe" /F /T /PID $Process.Id *> $null
     return ($LASTEXITCODE -eq 0 -and $Process.WaitForExit(10000))
 }
-function Invoke-BoundedCommand([string]$Name, [string]$FilePath, [string[]]$Arguments, [int]$TimeoutSeconds) {
+function Invoke-BoundedCommand([string]$Name, [string]$FilePath, [string[]]$Arguments, [int]$TimeoutSeconds, [string]$InputPath) {
     $safe = ($Name -replace '[^A-Za-z0-9_.-]', '_'); $stdout = Join-Path $commandDirectory "$safe.stdout.log"; $stderr = Join-Path $commandDirectory "$safe.stderr.log"
-    $started = Get-Date; $process = Start-Process -FilePath $FilePath -ArgumentList $Arguments -PassThru -RedirectStandardOutput $stdout -RedirectStandardError $stderr
+    $redirect = @{}
+    if ($InputPath) { $redirect.RedirectStandardInput = $InputPath }
+    $started = Get-Date; $process = Start-Process -FilePath $FilePath -ArgumentList $Arguments -PassThru -RedirectStandardOutput $stdout -RedirectStandardError $stderr @redirect
     # Keep the real exit status available after WaitForExit on Windows PowerShell 5.1.
     $null = $process.Handle
     $timedOut = -not $process.WaitForExit($TimeoutSeconds * 1000); $cleanup = $true; $exitCode = $null
@@ -105,25 +107,18 @@ try {
     $autoError = Test-AutoTuneTerminalResult ([pscustomobject]@{timedOut=$autotune.timed_out; exitCode=$autotune.exit_code; stdout=$autotune.stdout})
     Set-Stage AUTOTUNE $(if($autotune.timed_out){'TIMEOUT'}elseif($autoError){'FAIL'}else{'PASS'}) "$autoError stdout=$($autotune.stdout); stderr=$($autotune.stderr)"
     if ($autoError) { throw $autoError }
-    $launcherPatterns = [ordered]@{
-        'general_recommended.cmd' = 'Engine started successfully'
-        'general_autotune.cmd' = 'AUTOTUNE'
-        'general_universal.cmd' = 'Engine started successfully'
-        'general_alt1_multisplit.cmd' = 'Engine started successfully'
-        'general_alt2_fake_tls.cmd' = 'Engine started successfully'
-        'service_control.cmd' = 'Control'
-    }
     $launcherOK = $true
-    foreach ($launcherName in $launcherPatterns.Keys) {
+    foreach ($launcherName in 'general_recommended.cmd','general_autotune.cmd','general_universal.cmd','general_alt1_multisplit.cmd','general_alt2_fake_tls.cmd','service_control.cmd') {
         $launcher = Join-Path $extract $launcherName
         if (-not (Test-Path $launcher -PathType Leaf)) { $launcherOK = $false; continue }
-        $record = Invoke-BoundedCommand "launcher-$([IO.Path]::GetFileNameWithoutExtension($launcherName))" $env:ComSpec @('/d','/c',("`"$launcher`"")) 20
-        $output = if (Test-Path $record.stdout) { Get-Content $record.stdout -Raw } else { '' }
-        $started = $output -match [regex]::Escape($launcherPatterns[$launcherName])
-        if (-not $started -or -not $record.cleanup_succeeded -or (-not $record.timed_out -and $record.exit_code -ne 0)) { $launcherOK = $false }
+        $spec = Get-LauncherSmokeSpec $launcher $bundle $AutoTuneTimeoutSeconds
+        $record = Invoke-BoundedCommand "launcher-$([IO.Path]::GetFileNameWithoutExtension($launcherName))" $env:ComSpec $spec.arguments $spec.timeoutSeconds $spec.stdin
+        $capture = [pscustomobject]@{ timedOut=$record.timed_out; exitCode=$record.exit_code; stdout=$record.stdout }
+        $failure = Test-LauncherSmokeResult $launcher $spec $capture
+        if ($failure) { throw "Launcher $launcherName failed: $failure" }
         if (Get-Process Unbound,winws2 -ErrorAction SilentlyContinue) { throw 'Unexpected process after launcher smoke; manual inspection required.' }
     }
-    Set-Stage LAUNCHERS $(if($launcherOK){'PASS'}else{'FAIL'}) 'Individual launcher records retained; bounded long-running launchers are terminated after startup evidence.'
+    Set-Stage LAUNCHERS $(if($launcherOK){'PASS'}else{'FAIL'}) 'Individual launcher records retained; launchers must exit normally.'
 } catch {
     $results.harness_error = $_.Exception.Message
     foreach ($stage in 'ARTIFACT_IDENTITY','CLEAN_DATA_PLANE','KERNEL_ACCEPTANCE','PROFILE_LIFECYCLE','RECOMMENDED_SMOKE','TLS_PROBE_OUTPUT','AUTOTUNE','LAUNCHERS') {

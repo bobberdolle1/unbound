@@ -18,7 +18,12 @@ function Import-HarnessFunctions([string[]]$Names) {
 
 Describe 'offline physical acceptance harness helpers' {
     BeforeAll {
-        Import-HarnessFunctions @('Save-Results', 'Get-ProcessTreeIds', 'Stop-HarnessProcessTree', 'Register-HarnessProcess', 'Invoke-Captured', 'Invoke-BoundedDiagnostic', 'Get-RecommendedStageResult', 'Get-CapturedStageResult')
+        Import-HarnessFunctions @(
+            'Save-Results', 'Get-ProcessTreeIds', 'Stop-HarnessProcessTree', 'Register-HarnessProcess',
+            'Start-HarnessCapture', 'Complete-HarnessCapture', 'Invoke-Captured', 'Invoke-BoundedDiagnostic',
+            'Get-WebProbeTargets', 'Invoke-DotNetWebProbe', 'Start-DotNetWebProbe', 'Get-WebProbeResult',
+            'Get-CurlProbeResult', 'Get-RecommendedStageResult', 'Get-CapturedStageResult'
+        )
     }
 
     BeforeEach {
@@ -87,10 +92,113 @@ Describe 'offline physical acceptance harness helpers' {
     It 'requires all four probes and the same owned engine across the measurement' {
         $run = [pscustomobject]@{ timedOut=$false; exitCode=0; probes=@(); ownedAcrossProbes=$true; activeState=@{processes=@(@{ProcessName='winws2'})} }
         (Get-RecommendedStageResult $run).status | Should Be 'FAIL'
-        $run.probes = @(1..4 | ForEach-Object { @{ok=$true} })
+        $targets = Get-WebProbeTargets
+        $run.probes = @($targets.Keys | ForEach-Object { @{name=$_; url=$targets[$_]; client='HttpWebRequest'; ok=$true; httpStatus=200} })
         (Get-RecommendedStageResult $run).status | Should Be 'PASS'
+        $run.probes[1].client = 'curl'
+        (Get-RecommendedStageResult $run).status | Should Be 'FAIL'
+        $run.probes[1].client = 'HttpWebRequest'
+        $run.probes[1].url = 'https://www.youtube.com/generate_204'
+        (Get-RecommendedStageResult $run).status | Should Be 'FAIL'
+        $run.probes[1].url = $targets.YouTube
+        $run.probes[1].httpStatus = 403
+        (Get-RecommendedStageResult $run).status | Should Be 'FAIL'
+        $run.probes[1].httpStatus = 200
+        $run.probes[1].ok = 'false'
+        (Get-RecommendedStageResult $run).status | Should Be 'FAIL'
+        $run.probes[1].ok = $true
+        $original = $run.probes[1]
+        $run.probes[1] = $run.probes[0]
+        (Get-RecommendedStageResult $run).status | Should Be 'FAIL'
+        $run.probes[1] = $original
         $run.ownedAcrossProbes = $false
         (Get-RecommendedStageResult $run).status | Should Be 'FAIL'
+    }
+
+    It 'retains a .NET socket reset even if paired curl succeeds' {
+        $stdout = Join-Path $TestDrive 'dotnet.stdout.log'
+        [IO.File]::WriteAllText($stdout, '{"error":"reset","socketError":10054,"elapsedMs":120,"httpStatus":null}')
+        $capture = [pscustomobject]@{ timedOut=$false; exitCode=0; stdout=$stdout }
+        $record = Get-WebProbeResult 'YouTube' 'https://www.youtube.com/' 'UA' $capture @{ok=$true; httpStatus=200}
+        $record.ok | Should Be $false
+        $record.dotnet.evidence.socketError | Should Be 10054
+        $record.curl.httpStatus | Should Be 200
+    }
+
+    It 'distinguishes diagnostic curl availability, HTTP errors and failed probe execution' {
+        $stdout = Join-Path $TestDrive 'probe.json'
+        foreach ($case in @(
+            @{ json='{"error":null,"httpStatus":200,"elapsedMs":58}'; expected=$true },
+            @{ json='{"error":"forbidden","httpStatus":403,"elapsedMs":50}'; expected=$false; status=403 },
+            @{ json='{"error":null,"httpStatus":302,"elapsedMs":10}'; expected=$false },
+            @{ json='{"error":"timeout","httpStatus":200,"elapsedMs":12000}'; expected=$false },
+            @{ json='{"httpStatus":200'; expected=$false }
+        )) {
+            [IO.File]::WriteAllText($stdout, $case.json)
+            $capture = [pscustomobject]@{ timedOut=$false; exitCode=0; stdout=$stdout }
+            $record = Get-WebProbeResult 'YouTube' 'https://www.youtube.com/' 'UA' $capture @{error='CURL_UNAVAILABLE'}
+            $record.ok | Should Be $case.expected
+            if ($case.status) { $record.httpStatus | Should Be $case.status }
+        }
+        $capture.timedOut = $true
+        (Get-WebProbeResult 'YouTube' 'https://www.youtube.com/' 'UA' $capture $null).error | Should Be 'PROCESS_TIMEOUT'
+    }
+
+    It 'keeps the curl HTTP code but never counts a broken transfer as success' {
+        $stdout = Join-Path $TestDrive 'comparison.stdout.log'
+        [IO.File]::WriteAllText($stdout, "200`t0.250`t192.0.2.1")
+        $comparison = Get-CurlProbeResult ([pscustomobject]@{stdout=$stdout;exitCode=18;timedOut=$false})
+        $comparison.httpStatus | Should Be 200
+        $comparison.remoteIp | Should Be '192.0.2.1'
+        $comparison.ok | Should Be $false
+        $comparison.error | Should Be 'CURL_EXIT_18'
+        $timeout = Get-CurlProbeResult ([pscustomobject]@{stdout=$stdout;exitCode=$null;timedOut=$true})
+        $timeout.error | Should Be 'PROCESS_TIMEOUT'
+        $timeout.httpStatus | Should Be $null
+    }
+
+    It 'rejects insecure requests without attempting a network connection' {
+        $bundle = $TestDrive
+        $url = 'http://example.invalid/'
+        $job = Start-DotNetWebProbe 'insecure' $url 'UA'
+        $capture = Complete-HarnessCapture $job 5000
+        $probe = Get-WebProbeResult 'insecure' $url 'UA' $capture $null
+        $probe.error | Should Be 'INSECURE_REDIRECT'
+        $probe.httpStatus | Should Be $null
+    }
+
+    It 'executes bounded launchers in paths with spaces and exits the control menu via stdin' {
+        $bundle = Join-Path $TestDrive 'launcher & input'
+        New-Item -ItemType Directory -Path $bundle | Out-Null
+        $control = Join-Path $bundle 'service_control.cmd'
+        $profile = Join-Path $bundle 'general_recommended.cmd'
+        [IO.File]::WriteAllLines($control, @('@echo off','if not "%~1"=="--acceptance-smoke" exit /b 5','set /p option=','if not "%option%"=="12" exit /b 4','echo UNBOUND CONTROL CENTER','exit /b 0'))
+        [IO.File]::WriteAllLines($profile, @('@echo off','if not "%~1"=="--acceptance-smoke" exit /b 5','echo Engine started successfully','echo Engine stopped','exit /b 0'))
+        foreach ($launcher in $control,$profile) {
+            $spec = Get-LauncherSmokeSpec $launcher $bundle 120
+            $capture = Invoke-Captured 'launcher' $env:ComSpec $spec.arguments 5 $spec.stdin
+            (Test-LauncherSmokeResult $launcher $spec $capture) | Should Be $null
+        }
+        $capture.exitCode = 17
+        (Test-LauncherSmokeResult $profile $spec $capture) | Should Be 'PROCESS_EXIT_17'
+        $capture.timedOut = $true
+        (Test-LauncherSmokeResult $profile $spec $capture) | Should Be 'PROCESS_TIMEOUT'
+    }
+
+    It 'rejects an AutoTune launcher that reports a winner without starting and stopping it' {
+        $launcher = Join-Path $TestDrive 'general_autotune.cmd'
+        $stdout = Join-Path $TestDrive 'auto.stdout.log'
+        New-Item -ItemType File -Path $launcher | Out-Null
+        $spec = Get-LauncherSmokeSpec $launcher $TestDrive 420
+        $capture = [pscustomobject]@{ timedOut=$false; exitCode=0; stdout=$stdout }
+        $winner = 'AUTOTUNE_RESULT_JSON={"completed":true,"cancelled":false,"lifecycle_failures":0,"profiles_total":1,"profiles_attempted":1,"profiles_completed":1,"profiles_failed_to_start":0,"winner":"Recommended","baseline":{}}'
+        [IO.File]::WriteAllText($stdout, $winner)
+        (Test-LauncherSmokeResult $launcher $spec $capture) | Should Be 'LAUNCHER_LIFECYCLE_INCOMPLETE'
+        [IO.File]::WriteAllText($stdout, "$winner`nEngine started successfully`nEngine stopped")
+        (Test-LauncherSmokeResult $launcher $spec $capture) | Should Be $null
+        $open = 'AUTOTUNE_RESULT_JSON={"completed":true,"cancelled":false,"lifecycle_failures":0,"profiles_total":1,"profiles_attempted":0,"profiles_completed":0,"profiles_failed_to_start":0,"winner":"","no_action_needed":true,"baseline_available":1,"baseline":{"A":{"OK":true}}}'
+        [IO.File]::WriteAllText($stdout, $open)
+        (Test-LauncherSmokeResult $launcher $spec $capture) | Should Be $null
     }
 
     It 'captures a completed process exit code without a stale process state' {

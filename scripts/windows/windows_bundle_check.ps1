@@ -147,10 +147,11 @@ function Get-TlsProbeStage($ExitCode, [bool]$TimedOut, [string]$Stdout) {
     return $stage
 }
 
-function Test-AutoTuneTerminalResult([pscustomobject]$Capture, [switch]$AllowNoWinner) {
+function Test-AutoTuneTerminalResult([pscustomobject]$Capture, [switch]$AllowNoWinner, [string]$ActivationPattern) {
     if ($Capture.timedOut) { return 'PROCESS_TIMEOUT' }
     if (-not (Test-Path -LiteralPath $Capture.stdout -PathType Leaf)) { return 'AUTOTUNE_RESULT_MISSING' }
-    $records = [regex]::Matches([IO.File]::ReadAllText($Capture.stdout), '(?m)^AUTOTUNE_RESULT_JSON=(.*)$')
+    $text = [IO.File]::ReadAllText($Capture.stdout)
+    $records = [regex]::Matches($text, '(?m)^AUTOTUNE_RESULT_JSON=(.*)$')
     if ($records.Count -ne 1) { return 'AUTOTUNE_RESULT_COUNT_INVALID' }
     try { $result = $records[0].Groups[1].Value | ConvertFrom-Json -ErrorAction Stop } catch { return 'AUTOTUNE_RESULT_MALFORMED' }
     if ($null -eq $result) { return 'AUTOTUNE_RESULT_MALFORMED' }
@@ -173,6 +174,44 @@ function Test-AutoTuneTerminalResult([pscustomobject]$Capture, [switch]$AllowNoW
     }
     if ($result.profiles_attempted -ne $result.profiles_total -or $result.profiles_completed -ne $result.profiles_total -or
         [string]::IsNullOrWhiteSpace($result.winner)) { return 'AUTOTUNE_RESULT_INCOMPLETE' }
+    if ($ActivationPattern -and $text -notmatch $ActivationPattern) { return 'LAUNCHER_LIFECYCLE_INCOMPLETE' }
+    return $null
+}
+
+# Exercise the shipped batch entry points, not a second invocation of the CLI.
+# A normal exit lets the CLI clean up its driver and extracted runtime.
+function Get-LauncherSmokeSpec([string]$LauncherPath, [string]$Bundle, [int]$AutoTuneSeconds) {
+    $name = Split-Path -Leaf $LauncherPath
+    $stdin = $null
+    $timeout = 45
+    $pattern = '(?s)Engine started successfully.*Engine stopped'
+    if ($name -eq 'service_control.cmd') {
+        $stdin = Join-Path $Bundle 'service_control.stdin.txt'
+        [IO.File]::WriteAllText($stdin, "12`r`n", [Text.Encoding]::ASCII)
+        $pattern = 'UNBOUND CONTROL CENTER'
+    } elseif ($name -eq 'general_autotune.cmd') {
+        $timeout = $AutoTuneSeconds
+    }
+    # cmd expands %variables% even inside double quotes.
+    $path = (Resolve-Path -LiteralPath $LauncherPath -ErrorAction Stop).Path
+    if ($path.Contains('%')) { throw 'Launcher path must not contain percent signs.' }
+    return [pscustomobject]@{
+        arguments = [string[]]@('/d','/v:off','/s','/c',"`"`"$path`" --acceptance-smoke`"")
+        stdin = $stdin
+        timeoutSeconds = $timeout
+        pattern = $pattern
+    }
+}
+
+function Test-LauncherSmokeResult([string]$LauncherPath, $Spec, $Capture, [switch]$AllowNoWinner) {
+    if ($Capture.timedOut) { return 'PROCESS_TIMEOUT' }
+    if ($null -eq $Capture.exitCode) { return 'PROCESS_EXIT_MISSING' }
+    if (-not (Test-Path -LiteralPath $Capture.stdout -PathType Leaf)) { return 'LAUNCHER_OUTPUT_MISSING' }
+    if ((Split-Path -Leaf $LauncherPath) -eq 'general_autotune.cmd') {
+        return Test-AutoTuneTerminalResult $Capture -AllowNoWinner:$AllowNoWinner -ActivationPattern $Spec.pattern
+    }
+    if ($Capture.exitCode -ne 0) { return "PROCESS_EXIT_$($Capture.exitCode)" }
+    if ([IO.File]::ReadAllText($Capture.stdout) -notmatch $Spec.pattern) { return 'LAUNCHER_LIFECYCLE_INCOMPLETE' }
     return $null
 }
 

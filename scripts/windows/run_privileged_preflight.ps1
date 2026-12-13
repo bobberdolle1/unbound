@@ -95,18 +95,19 @@ function Invoke-LauncherSmoke([string]$LauncherPath) {
     $name = Split-Path $LauncherPath -Leaf
     $stdout = Join-Path $bundle "$name.stdout.log"
     $stderr = Join-Path $bundle "$name.stderr.log"
-    $process = Start-Process -FilePath $env:ComSpec -ArgumentList '/d','/c',"`"$LauncherPath`"" -PassThru -RedirectStandardOutput $stdout -RedirectStandardError $stderr
-    try {
-        $null = $process.Handle
-        Start-Sleep -Seconds 8
-        $started = @(Get-ProcessTreeIds $process.Id | ForEach-Object { Get-Process -Id $_ -ErrorAction SilentlyContinue } | Where-Object { $_.ProcessName -in 'Unbound','winws2' }).Count -gt 0
-        if (-not $started -and $name -eq 'general_autotune.cmd' -and $process.HasExited) {
-            $started = -not (Test-AutoTuneTerminalResult ([pscustomobject]@{ timedOut=$false; exitCode=$process.ExitCode; stdout=$stdout }))
-        }
-        return [pscustomobject]@{ name=$name; started=$started; stdout=$stdout; stderr=$stderr }
-    } finally {
+    $spec = Get-LauncherSmokeSpec $LauncherPath $bundle $AutoTuneSeconds
+    $redirect = @{}
+    if ($spec.stdin) { $redirect.RedirectStandardInput = $spec.stdin }
+    $process = Start-Process -FilePath $env:ComSpec -ArgumentList $spec.arguments -PassThru -RedirectStandardOutput $stdout -RedirectStandardError $stderr @redirect
+    $null = $process.Handle
+    if (-not $process.WaitForExit($spec.timeoutSeconds * 1000)) {
         Stop-TrackedProcessTree $process
+        throw "LAUNCHER_TIMEOUT: $name"
     }
+    $process.WaitForExit()
+    $capture = [pscustomobject]@{ timedOut=$false; exitCode=$process.ExitCode; stdout=$stdout }
+    $failure = Test-LauncherSmokeResult $LauncherPath $spec $capture -AllowNoWinner
+    return [pscustomobject]@{ name=$name; started=(-not $failure); error=$failure; exitCode=$process.ExitCode; stdout=$stdout; stderr=$stderr }
 }
 
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)

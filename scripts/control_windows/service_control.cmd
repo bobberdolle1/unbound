@@ -4,6 +4,7 @@ title UNBOUND Control Center
 
 net session >nul 2>&1
 if %errorLevel% neq 0 (
+    if "%~1"=="--acceptance-smoke" exit /b 1
     powershell -Command "Start-Process '%~dpnx0' -Verb RunAs"
     exit /b
 )
