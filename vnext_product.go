@@ -410,7 +410,7 @@ func (s *productVNextService) RunWithProgress(ctx context.Context, input AutoTun
 		}
 	}
 
-	tracker.emit("baseline", "Измерение прямого соединения и контрольного узла...", 25)
+	tracker.emit("baseline", "Проверка цели и контрольного узла без движка UNBOUND на текущем маршруте...", 25)
 	var result autotunevnext.Result
 	if s.deps.scopeResolver != nil {
 		scope, scopeErr := s.deps.scopeResolver.ResolveServiceScope(ctx, target)

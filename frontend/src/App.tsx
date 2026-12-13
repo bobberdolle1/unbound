@@ -10,17 +10,16 @@ import { LogJournalDrawer } from './components/terminal/LogJournalDrawer';
 import { ModalHost } from './components/modals/ModalHost';
 
 import { backendService } from './services/backend';
-import { AutotuneProgressData, eventBus, windowService } from './services/window';
+import { AutotuneCompletion, AutotuneProgressData, eventBus, windowService } from './services/window';
 import { engine as WailsEngine, main as WailsMain } from '../wailsjs/go/models';
 
 import { usePlatform } from './hooks/usePlatform';
 import { useEngineController } from './hooks/useEngineController';
 import { useEngineEvents } from './hooks/useEngineEvents';
-import { usePingPolling } from './hooks/usePingPolling';
+import { useServiceHealth } from './hooks/useServiceHealth';
 import { useLogJournal } from './hooks/useLogJournal';
 import { useKeyboardShortcuts } from './hooks/useKeyboardShortcuts';
 import { useHostlists } from './hooks/useHostlists';
-import { useLuaEditor } from './hooks/useLuaEditor';
 
 const normalizeStartupProfileMode = (mode?: string) => {
   if (!mode || mode === 'Last Used' || mode === 'last_used') return 'Последний использованный';
@@ -45,7 +44,6 @@ export default function App() {
   const [managedVNextState, setManagedVNextState] = useState<WailsMain.AutoTuneVNextManagedStatus>(
     new WailsMain.AutoTuneVNextManagedStatus({ state: 'DIRECT', active: false, needs_revalidation: false })
   );
-  const { livePingData, pingHistory } = usePingPolling(engineState.status, managedVNextState.active);
   const logJournal = useLogJournal(engineState.status, engineState.isScanning);
   const hostlistsEditor = useHostlists();
   const { state: hostlistState, actions: hostlistActions } = hostlistsEditor;
@@ -62,12 +60,11 @@ export default function App() {
     setToasts((prev) => prev.filter((t) => t.id !== id));
   }, []);
 
-  const luaEditor = useLuaEditor(engineState.selectedProfile, engineActions.setSelectedProfile, addToast);
-  const { state: luaState, actions: luaActions } = luaEditor;
+  const [isLuaOpen, setIsLuaOpen] = useState(false);
 
   // Security & Diagnostics Overlays
-  const [privilegeError, setPrivilegeError] = useState<string>('');
-  const [conflictWarning, setConflictWarning] = useState<string[]>([]);
+  const [privilegeError, setPrivilegeError] = useState<string>();
+  const [privilegeDismissed, setPrivilegeDismissed] = useState(false);
   const [isDiagOpen, setIsDiagOpen] = useState<boolean>(false);
   const [diagResults, setDiagResults] = useState<WailsEngine.DiagnosticResult[]>([]);
   const [isDiagRunning] = useState<boolean>(false);
@@ -77,6 +74,14 @@ export default function App() {
   const [isStrategyLabOpen, setIsStrategyLabOpen] = useState(false);
   const [isAutoTuneVNextOpen, setIsAutoTuneVNextOpen] = useState(false);
   const [isAutoTuneVNextRunning, setIsAutoTuneVNextRunning] = useState(false);
+  const serviceHealth = useServiceHealth(
+    engineState.status,
+    managedVNextState.active,
+    engineState.isScanning || isAutoTuneVNextRunning || isDiagOpen || isStrategyLabOpen,
+    managedVNextState.active
+      ? `${managedVNextState.strategy_id}:${managedVNextState.target}:${managedVNextState.fingerprint}`
+      : `${engineState.selectedEngine}:${engineState.selectedProfile}`
+  );
 
   // Operations States
   const [isVerifyingAssets, setIsVerifyingAssets] = useState<boolean>(false);
@@ -96,31 +101,38 @@ export default function App() {
     enableTCPTimestamps: false,
     discordCacheAutoClean: false,
     secureDns: false,
-    autoReconnect: true,
+    autoReconnect: false,
     favoriteProfiles: [],
     autoTuneTargets: [],
     diagnosticsMode: 'quick',
     autoUpdatePolicy: 'notify',
   });
-  const initialSettingsLoaded = useRef(false);
+  const [settingsLoaded, setSettingsLoaded] = useState(false);
+  const [settingsBusy, setSettingsBusy] = useState(false);
+  const [settingsError, setSettingsError] = useState('');
+  const saving = useRef(false);
   const rawSettingsRef = useRef<Record<string, unknown>>({});
 
-  const updateSettings = useCallback((newSettingsOrUpdater: React.SetStateAction<AppSettings>) => {
-    setSettings((prev) => {
-      const next = typeof newSettingsOrUpdater === 'function' ? newSettingsOrUpdater(prev) : newSettingsOrUpdater;
-      const mergedPayload: Record<string, unknown> = {
-        ...rawSettingsRef.current,
-        ...next,
-      };
-      rawSettingsRef.current = mergedPayload;
-      if (initialSettingsLoaded.current) {
-        backendService.saveSettings(new WailsEngine.Settings(mergedPayload)).catch((err) => {
-          console.error('Failed to persist settings:', err);
-        });
-      }
-      return next as AppSettings;
-    });
-  }, []);
+  const updateSettings = useCallback(async (action: React.SetStateAction<AppSettings>) => {
+    if (!settingsLoaded || saving.current) return;
+    saving.current = true;
+    setSettingsBusy(true);
+    setSettingsError('');
+    try {
+      const next = typeof action === 'function' ? action(settings) : action;
+      const payload = { ...rawSettingsRef.current, ...next };
+      await backendService.saveSettings(new WailsEngine.Settings(payload));
+      rawSettingsRef.current = { ...payload, favoriteProfiles: rawSettingsRef.current.favoriteProfiles };
+      setSettings((current) => ({ ...next, favoriteProfiles: current.favoriteProfiles }));
+    } catch (error) {
+      const message = `Настройки не сохранены: ${String(error)}`;
+      setSettingsError(message);
+      if (activeTab !== 'settings') addToast({ id: Date.now(), type: 'error', title: 'Ошибка сохранения', message });
+    } finally {
+      saving.current = false;
+      setSettingsBusy(false);
+    }
+  }, [settingsLoaded, settings, addToast, activeTab]);
 
   // Theme sync
   useEffect(() => {
@@ -167,19 +179,29 @@ export default function App() {
       .checkPrivileges()
       .then((hasPriv) => {
         if (!active) return;
-        if (!hasPriv) {
-          const msg = platform === 'darwin' ? 'Требуются права root (sudo).' : 'Требуются права администратора.';
-          setPrivilegeError(msg);
-        } else {
-          setPrivilegeError('');
-        }
+        const message = platform === 'darwin' ? 'Требуются права root (sudo).' : 'Требуются права администратора.';
+        setPrivilegeError((current) => current || (hasPriv ? '' : message));
       })
-      .catch(() => {});
+      .catch(() => {
+        if (active) setPrivilegeError((current) => current || 'Не удалось проверить права доступа.');
+      });
+    return () => {
+      active = false;
+    };
+  }, [platform]);
 
+  useEffect(() => {
+    let active = true;
     backendService
       .checkConflicts()
       .then((conflicts) => {
-        if (active && conflicts && conflicts.length > 0) setConflictWarning(conflicts);
+        if (!active || !conflicts?.length) return;
+        addToast({
+          id: Date.now(),
+          type: 'info',
+          title: 'Сетевое окружение',
+          message: `${conflicts.join(', ')}. Это может повлиять на результаты проверки, но не означает конфликт.`,
+        });
       })
       .catch(() => {});
 
@@ -187,7 +209,8 @@ export default function App() {
       .getSettings()
       .then((s: WailsEngine.Settings) => {
         if (!active) return;
-        const raw = (s || {}) as unknown as Record<string, unknown>;
+        if (!s || typeof s !== 'object') throw new Error('Пустой ответ');
+        const raw = s as unknown as Record<string, unknown>;
         const effectiveFavorites = favoritesStateRef.current.loaded
           ? favoritesStateRef.current.list
           : Array.isArray(s?.favoriteProfiles)
@@ -206,24 +229,22 @@ export default function App() {
           enableTCPTimestamps: Boolean(s?.enableTCPTimestamps),
           discordCacheAutoClean: Boolean(s?.discordCacheAutoClean),
           secureDns: Boolean(s?.secureDns),
-          autoReconnect: s?.autoReconnect !== undefined ? Boolean(s.autoReconnect) : true,
+          autoReconnect: Boolean(s.autoReconnect),
           favoriteProfiles: effectiveFavorites,
           autoTuneTargets: Array.isArray(s?.autoTuneTargets) ? s.autoTuneTargets : [],
           diagnosticsMode: s?.diagnosticsMode ?? 'quick',
           autoUpdatePolicy: s?.autoUpdatePolicy ?? 'notify',
         });
-        initialSettingsLoaded.current = true;
+        setSettingsLoaded(true);
       })
-      .catch(() => {
-        if (active) {
-          initialSettingsLoaded.current = true;
-        }
+      .catch((error) => {
+        if (active) setSettingsError(`Настройки не загружены. Запись отключена: ${String(error)}`);
       });
 
     return () => {
       active = false;
     };
-  }, [platform]);
+  }, [addToast]);
 
   // Sync favoriteProfiles changes (including unstarring the last favorite -> []) into rawSettingsRef & settings
   useEffect(() => {
@@ -270,16 +291,14 @@ export default function App() {
   );
 
   const handleAutotuneComplete = useCallback(
-    (data: { success: boolean; profile?: string; error?: string }) => {
+    (data: AutotuneCompletion) => {
       engineActions.setIsScanning(false);
-      if (data.success && data.profile) {
-        engineActions.setSelectedProfile(data.profile);
-        engineActions.setScanProgress(`✅ Готово! Профиль: ${data.profile}`);
-      } else {
-        engineActions.setScanProgress(`❌ ${data.error || 'Рабочий профиль не найден'}`);
-      }
+      if (data.success && data.profile) engineActions.setSelectedProfile(data.profile);
+      const message = data.message || data.error || (data.profile ? `Запущен профиль: ${data.profile}` : 'Профиль не выбран');
+      engineActions.setScanProgress(message);
+      addToast({ id: Date.now(), type: data.success ? 'info' : 'error', title: 'Автоподбор', message });
     },
-    [engineActions]
+    [engineActions, addToast]
   );
 
   const handleProfileChanged = useCallback(
@@ -293,12 +312,12 @@ export default function App() {
 
   const handleProfileError = useCallback(
     (msg: string) => {
-      const errorText = msg || 'Не удалось подобрать рабочий профиль при автопереключении.';
+      const errorText = msg || 'Не удалось восстановить профиль.';
       logJournal.addEngineLog(`[ERROR] ${errorText}`);
       addToast({
         id: Date.now() + Math.random(),
         type: 'error',
-        title: 'Сбой переключения профиля',
+        title: 'Сбой восстановления профиля',
         message: errorText,
       });
     },
@@ -309,7 +328,10 @@ export default function App() {
   useEngineEvents({
     onStatusChange: engineActions.setStatus,
     onEnginesChange: engineActions.setEngines,
-    onPrivilegeError: setPrivilegeError,
+    onPrivilegeError: (message) => {
+      setPrivilegeError(message || 'Не удалось проверить права доступа.');
+      setPrivilegeDismissed(false);
+    },
     onAddToast: addToast,
     onAutotuneStart: engineActions.setIsScanning,
     onAutotuneProgress: handleAutotuneProgress,
@@ -342,8 +364,7 @@ export default function App() {
   useKeyboardShortcuts(
     useCallback(() => {
       setIsDiagOpen(false);
-      luaActions.setIsLuaOpen(false);
-    }, [luaActions]),
+    }, []),
     handleShortcutToggleLogs
   );
 
@@ -384,10 +405,11 @@ export default function App() {
     setIsGeneratingReport(true);
     try {
       const report = await backendService.generateDiagnosticReport();
-      await backendService.exportLogs(report);
-      addToast({ id: Date.now(), type: 'success', title: 'Диагностический отчёт', message: 'Отчёт сохранён в файл.' });
+      if (await backendService.exportLogs(report)) {
+        addToast({ id: Date.now(), type: 'success', title: 'Диагностический отчёт', message: 'Отчёт сохранён в файл.' });
+      }
     } catch (err) {
-      console.error(err);
+      addToast({ id: Date.now(), type: 'error', title: 'Ошибка экспорта', message: String(err) });
     } finally {
       setIsGeneratingReport(false);
     }
@@ -400,11 +422,11 @@ export default function App() {
       addToast({
         id: Date.now(),
         type: 'success',
-        title: 'Списки обновлены',
-        message: result || 'Списки обхода успешно обновлены.',
+        title: 'Списки проверены',
+        message: result,
       });
-    } catch {
-      addToast({ id: Date.now(), type: 'error', title: 'Ошибка обновления', message: 'Не удалось обновить хостлисты.' });
+    } catch (error) {
+      addToast({ id: Date.now(), type: 'error', title: 'Ошибка обновления списков', message: String(error) });
     } finally {
       setIsUpdatingHostlists(false);
     }
@@ -417,27 +439,15 @@ export default function App() {
     setIsDiagOpen(true);
   }, []);
 
-  const handleClearCache = async () => {
-    try {
-      const runningCheck = await backendService.checkDiscordRunning();
-      const isRunning = Array.isArray(runningCheck) ? Boolean(runningCheck[0]) : Boolean(runningCheck);
-      const procs = Array.isArray(runningCheck) && Array.isArray(runningCheck[1]) ? (runningCheck[1] as string[]) : [];
-      if (isRunning) {
-        setDiscordRunningProcs(procs);
-        setIsDiscordCleanModalOpen(true);
-        return;
-      }
-      await executeDiscordClean(false);
-    } catch (err) {
-      console.error('Check discord running error:', err);
-      await executeDiscordClean(false);
-    }
-  };
-
   const executeDiscordClean = async (closeIfRunning: boolean) => {
     setIsDiscordCleanModalOpen(false);
     try {
       const res = await backendService.clearDiscordCache(closeIfRunning);
+      if (res.status === 'RUNNING') {
+        setDiscordRunningProcs(res.runningProcesses || []);
+        setIsDiscordCleanModalOpen(true);
+        return;
+      }
       if (res && res.message) {
         const title =
           res.status === 'SUCCESS'
@@ -453,9 +463,9 @@ export default function App() {
     }
   };
 
-  const handleKillWinws2 = async () => {
+  const handleStopEngine = async () => {
     try {
-      await backendService.killWinws2();
+      await backendService.stopEngine();
       engineActions.setStatus('Stopped');
       windowService.showNotification('Успех', 'Движок обхода остановлен.');
     } catch {
@@ -475,7 +485,7 @@ export default function App() {
   const disableMain = isConnecting || engineState.isScanning || isAutoTuneVNextRunning;
 
   const statusLedState =
-    livePingData.status === 'error'
+    engineState.status === 'Error' && !isManagedVNextActive
       ? 'error'
       : isConnecting || engineState.isScanning
       ? 'connecting'
@@ -501,6 +511,7 @@ export default function App() {
                 <div className="text-xs text-[var(--ui-text-muted)] leading-snug">{toast.message}</div>
               </div>
               <button
+                aria-label="Закрыть уведомление"
                 onClick={() => removeToast(toast.id)}
                 className="text-[var(--ui-text-muted)] hover:text-[var(--ui-text)] text-sm"
               >
@@ -541,15 +552,14 @@ export default function App() {
             selectedEngine={engineState.selectedEngine}
             handleToggleFavorite={engineActions.handleToggleFavorite}
             favoriteProfiles={engineState.favoriteProfiles}
-            handleAutoTune={engineActions.handleAutoTune}
             openAutoTuneVNext={() => setIsAutoTuneVNextOpen(true)}
             vNextRunning={isAutoTuneVNextRunning}
             isScanning={engineState.isScanning}
             scanProgress={engineState.scanProgress}
             autotuneProgress={engineState.autotuneProgress}
             handleCancelAutoTune={engineActions.cancelAutoTune}
-            livePingData={livePingData}
-            pingHistory={pingHistory}
+            serviceHealth={serviceHealth}
+            onOpenDiagnostics={handleOpenDiagnostics}
             managedState={managedVNextState}
             revertManaged={() => backendService.revertAutoTuneVNext().then(setManagedVNextState)}
           />
@@ -562,8 +572,10 @@ export default function App() {
             setSelectedProfile={engineActions.setSelectedProfile}
             favoriteProfiles={engineState.favoriteProfiles}
             isConnected={isConnected}
-            openLuaEditor={luaActions.openLuaEditor}
-            openStrategyLab={() => setIsStrategyLabOpen(true)}
+            platform={platform}
+            isBusy={disableMain}
+            openLuaEditor={() => setIsLuaOpen(true)}
+            openStrategyLab={platform === 'darwin' ? undefined : () => setIsStrategyLabOpen(true)}
           />
         )}
 
@@ -583,6 +595,9 @@ export default function App() {
           <SettingsView
             settings={settings}
             setSettings={updateSettings}
+            platform={platform}
+            settingsBusy={!settingsLoaded || settingsBusy}
+            settingsError={settingsError}
             theme={theme}
             setThemeState={setThemeState}
             startupProfiles={engineState.sortedProfiles}
@@ -593,8 +608,8 @@ export default function App() {
             isGeneratingReport={isGeneratingReport}
             handleUpdateHostlists={handleUpdateHostlists}
             isUpdatingHostlists={isUpdatingHostlists}
-            handleClearCache={handleClearCache}
-            handleKillWinws2={handleKillWinws2}
+            handleClearCache={() => executeDiscordClean(false)}
+            handleStopEngine={handleStopEngine}
           />
         )}
       </div>
@@ -611,15 +626,9 @@ export default function App() {
 
       {/* MODALS HOST */}
       <ModalHost
-        conflictWarning={conflictWarning}
-        onIgnoreConflicts={() => setConflictWarning([])}
-        onKillConflicts={async () => {
-          await backendService.killConflicts();
-          setConflictWarning([]);
-        }}
-        privilegeError={privilegeError}
+        privilegeError={privilegeDismissed ? '' : privilegeError || ''}
         platform={platform}
-        onClosePrivilegeModal={() => setPrivilegeError('')}
+        onClosePrivilegeModal={() => setPrivilegeDismissed(true)}
         isDiagOpen={isDiagOpen}
         isDiagRunning={isDiagRunning}
         diagResults={diagResults}
@@ -633,9 +642,9 @@ export default function App() {
         onCloseStrategyLab={() => setIsStrategyLabOpen(false)}
         isAutoTuneVNextOpen={isAutoTuneVNextOpen}
         onCloseAutoTuneVNext={() => setIsAutoTuneVNextOpen(false)}
+        onLegacyAutoTune={engineState.selectedEngine ? engineActions.handleAutoTune : undefined}
         onAutoTuneVNextRunningChange={setIsAutoTuneVNextRunning}
         onSaveDiscoveredProfileSuccess={(name) => {
-          engineActions.setSelectedProfile(name);
           addToast({
             id: Date.now(),
             type: 'success',
@@ -643,23 +652,17 @@ export default function App() {
             message: `Стратегия сохранена как «${name}»`,
           });
         }}
-        isLuaOpen={luaState.isLuaOpen}
-        onCloseLuaModal={() => luaActions.setIsLuaOpen(false)}
-        luaTab={luaState.luaTab}
-        setLuaTab={luaActions.setLuaTab}
-        luaIsAuto={luaState.luaIsAuto}
-        setLuaIsAuto={luaActions.setLuaIsAuto}
-        luaFakeBlob={luaState.luaFakeBlob}
-        setLuaFakeBlob={luaActions.setLuaFakeBlob}
-        luaPos={luaState.luaPos}
-        setLuaPos={luaActions.setLuaPos}
-        luaFool={luaState.luaFool}
-        setLuaFool={luaActions.setLuaFool}
-        luaTtl={luaState.luaTtl}
-        setLuaTtl={luaActions.setLuaTtl}
-        luaCode={luaState.luaCode}
-        setLuaCode={luaActions.setLuaCode}
-        onSaveLua={luaActions.saveLuaStrategy}
+        isLuaOpen={isLuaOpen}
+        onCloseLuaModal={() => setIsLuaOpen(false)}
+        onLuaSaved={() => {
+          setIsLuaOpen(false);
+          addToast({
+            id: Date.now(),
+            type: 'success',
+            title: 'Lua сохранён',
+            message: 'Чтобы применить изменения, запустите Custom Profile на главной.',
+          });
+        }}
       />
     </div>
   );

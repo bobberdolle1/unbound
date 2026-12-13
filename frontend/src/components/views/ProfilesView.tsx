@@ -1,75 +1,104 @@
 import React from 'react';
 import { cn } from '../../lib/cn';
-import { UIGear, UIStar, UIZap } from '../icons';
+import { customProfileName, groupProfiles } from '../../lib/profiles';
+import { UICheck, UIGear, UIStar, UIZap } from '../icons';
 
 interface ProfilesViewProps {
   sortedProfiles: string[];
   selectedProfile: string;
   setSelectedProfile: (profile: string) => void;
   favoriteProfiles: string[];
+  platform: string;
   isConnected: boolean;
+  isBusy: boolean;
   openLuaEditor: () => void;
   openStrategyLab?: () => void;
 }
+
 export const ProfilesView: React.FC<ProfilesViewProps> = ({
   sortedProfiles,
   selectedProfile,
   setSelectedProfile,
   favoriteProfiles,
+  platform,
   isConnected,
+  isBusy,
   openLuaEditor,
   openStrategyLab,
 }) => {
+  const id = React.useId();
+  const locked = isConnected || isBusy;
+  const profiles = new Set(sortedProfiles);
+  const hasBuilder = profiles.has(customProfileName);
+  const groups = groupProfiles(profiles, favoriteProfiles, platform);
+
   return (
-    <div className="flex-1 flex flex-col gap-4">
-      <div className="bg-[var(--ui-surface-elevated)] border border-[var(--ui-border)] rounded-[var(--ui-radius)] p-4 space-y-3">
+    <div className="min-w-0 space-y-4 rounded-[var(--ui-radius)] border border-[var(--ui-border)] bg-[var(--ui-surface-elevated)] p-3 sm:p-4">
+      <div className="space-y-1">
         <h3 className="text-sm font-semibold text-[var(--ui-text)]">Управление профилями обхода</h3>
         <p className="text-xs text-[var(--ui-text-muted)]">
-          Выбирайте готовые профили или настраивайте собственные кастомные LUA-скрипты.
+          {isConnected
+            ? 'Чтобы сменить профиль, остановите движок на главном экране.'
+            : isBusy
+            ? 'Выбор профиля недоступен во время запуска и автоподбора.'
+            : profiles.size === 0
+            ? 'Нет доступных профилей.'
+            : 'Выберите профиль здесь и запустите его на главном экране.'}
         </p>
-
-        <div className="space-y-2 pt-2">
-          {sortedProfiles.map((prof, idx) => (
-            <div
-              key={idx}
-              onClick={() => !isConnected && setSelectedProfile(prof)}
-              className={cn(
-                'p-3 rounded-lg border text-xs font-medium flex items-center justify-between cursor-pointer transition-all',
-                selectedProfile === prof
-                  ? 'border-[var(--ui-border-strong)] bg-[var(--ui-panel)] text-[var(--ui-text)]'
-                  : 'border-[var(--ui-border)] text-[var(--ui-text-muted)] hover:text-[var(--ui-text)]'
-              )}
-            >
-              <div className="flex items-center gap-2">
-                <span>{prof}</span>
-                {prof.includes('Adaptive') && (
-                  <span className="text-[9px] px-1.5 py-0.5 rounded font-mono font-semibold bg-purple-500/20 text-purple-400 border border-purple-500/30">
-                    EXPERIMENTAL
-                  </span>
-                )}
-              </div>
-              {favoriteProfiles.includes(prof) && <UIStar className="w-3.5 h-3.5 fill-current text-amber-400" />}
-            </div>
-          ))}
-        </div>
-
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 mt-3">
-          <button
-            onClick={openStrategyLab}
-            className="btn-ui-primary flex items-center justify-center gap-1.5 py-2 text-xs"
-          >
-            <UIZap className="w-4 h-4 text-emerald-400" />
-            <span>Strategy Lab</span>
-          </button>
-          <button
-            onClick={openLuaEditor}
-            className="btn-ui-secondary flex items-center justify-center gap-1.5 py-2 text-xs"
-          >
-            <UIGear className="w-4 h-4" />
-            <span>Конструктор LUA</span>
-          </button>
-        </div>
       </div>
+
+      {(openStrategyLab || hasBuilder) && (
+        <div className="flex flex-wrap gap-2">
+          {openStrategyLab && (
+            <button type="button" className="btn-ui-secondary flex-auto" disabled={locked} onClick={openStrategyLab}>
+              <UIZap className="h-4 w-4" />
+              Strategy Lab
+            </button>
+          )}
+          {hasBuilder && (
+            <button type="button" className="btn-ui-secondary flex-auto" disabled={locked} onClick={openLuaEditor}>
+              <UIGear className="h-4 w-4" />
+              Конструктор Lua
+            </button>
+          )}
+        </div>
+      )}
+
+      {Array.from(groups, ([section, rows], groupIndex) => rows.length > 0 && (
+        <fieldset key={section} className="min-w-0">
+          <legend className="mb-1.5 text-xs font-semibold text-[var(--ui-text)]">{section}</legend>
+          <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+            {rows.map(({ name, hint }, index) => {
+              const selected = name === selectedProfile;
+              const hintId = `${id}-${groupIndex}-${index}`;
+              return (
+                <button
+                  key={name}
+                  type="button"
+                  aria-label={name}
+                  aria-describedby={hint ? hintId : undefined}
+                  aria-pressed={selected}
+                  disabled={locked}
+                  onClick={() => setSelectedProfile(name)}
+                  className={cn(
+                    'flex min-h-10 min-w-0 items-center gap-2 rounded-[var(--ui-radius)] border px-3 py-2 text-left text-xs transition-colors enabled:cursor-pointer disabled:cursor-not-allowed',
+                    selected
+                      ? 'border-[var(--ui-border-strong)] bg-[var(--ui-panel)]'
+                      : 'border-[var(--ui-border)] enabled:hover:bg-[var(--ui-surface-hover)]'
+                  )}
+                >
+                  <span className="min-w-0 flex-1 [overflow-wrap:anywhere]">
+                    <span className="block font-medium text-[var(--ui-text)]">{name}</span>
+                    {hint && <span id={hintId} className="mt-0.5 block text-[var(--ui-text-muted)]">{hint}</span>}
+                  </span>
+                  {section === 'Избранное' && <UIStar className="h-3.5 w-3.5 shrink-0 fill-current" />}
+                  {selected && <UICheck className="h-4 w-4 shrink-0" />}
+                </button>
+              );
+            })}
+          </div>
+        </fieldset>
+      ))}
     </div>
   );
 };

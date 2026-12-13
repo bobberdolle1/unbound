@@ -22,6 +22,7 @@ export interface AutoTuneVNextServiceGraphResult {
   hosts: string[];
   verified_hosts: string[];
   applied: boolean;
+  strategy_id?: string;
   summary: string;
   errors: string[];
 }
@@ -31,11 +32,10 @@ interface ExtendedWailsGoApp {
   GetAutoTuneVNextHistorySummary?: () => Promise<AutoTuneVNextHistorySummary>;
   ClearAutoTuneVNextHistory?: () => Promise<void>;
   GetAutoTuneVNextServicePresets?: () => Promise<AutoTuneVNextServicePreset[]>;
-  AutoTuneVNextServiceGraph?: (presetID: string) => Promise<AutoTuneVNextServiceGraphResult>;
+  AutoTuneVNextServiceGraph?: (presetID: string, applyStrategyID: string) => Promise<AutoTuneVNextServiceGraphResult>;
   RevertAutoTuneVNextServiceGraph?: () => Promise<void>;
   GetAutoTuneVNextManagedStatus?: () => Promise<main.AutoTuneVNextManagedStatus>;
   StartDoctor?: (mode: string) => Promise<engine.DoctorRunStart>;
-  SaveSettings?: (settings: engine.Settings) => Promise<void>;
 }
 
 function getGoApp(): ExtendedWailsGoApp | undefined {
@@ -64,9 +64,9 @@ export const backendService = {
   getProfiles: (engineName: string) => WailsApp.GetProfiles(engineName),
   startEngine: (engineName: string, profileName: string) => WailsApp.StartEngine(engineName, profileName),
   stopEngine: () => WailsApp.StopEngine(),
+  getStatus: () => WailsApp.GetStatus(),
   autoTune: () => WailsApp.AutoTune(),
   cancelAutoTune: () => WailsApp.CancelAutoTune(),
-  killWinws2: () => WailsApp.KillWinws2(),
   getAutoTuneVNextExperimentConfig: () => WailsApp.GetAutoTuneVNextExperimentConfig(),
   runExperimentalAutoTuneVNext: (presetId: string, customTarget: string) =>
     WailsApp.RunExperimentalAutoTuneVNext(presetId, customTarget),
@@ -117,10 +117,10 @@ export const backendService = {
     }
     return Promise.resolve(DEFAULT_SERVICE_GRAPH_PRESETS.map((p) => ({ ...p, hosts: [...p.hosts] })));
   },
-  autoTuneVNextServiceGraph: (presetID: string): Promise<AutoTuneVNextServiceGraphResult> => {
+  autoTuneVNextServiceGraph: (presetID: string, applyStrategyID: string): Promise<AutoTuneVNextServiceGraphResult> => {
     const goApp = getGoApp();
     if (typeof goApp?.AutoTuneVNextServiceGraph === 'function') {
-      return goApp.AutoTuneVNextServiceGraph(presetID);
+      return goApp.AutoTuneVNextServiceGraph(presetID, applyStrategyID);
     }
     return Promise.resolve({
       status: 'UNAVAILABLE',
@@ -142,13 +142,9 @@ export const backendService = {
 
   // Settings & System
   getSettings: () => WailsApp.GetSettings(),
-  saveSettings: (settings: engine.Settings): Promise<void> => {
-    const goApp = getGoApp();
-    if (typeof goApp?.SaveSettings === 'function') {
-      return WailsApp.SaveSettings(settings);
-    }
-    return Promise.resolve();
-  },
+  saveSettings: (settings: engine.Settings) => WailsApp.SaveSettings(settings),
+  getDNSStatus: async () => WailsApp.GetDNSStatus(),
+  recoverDNS: () => WailsApp.RecoverDNS(),
   getAppVersion: () => WailsApp.GetAppVersion(),
   getOSPlatform: () => WailsApp.GetOSPlatform(),
   toggleFavoriteProfile: (profile: string) => WailsApp.ToggleFavoriteProfile(profile),
@@ -162,7 +158,6 @@ export const backendService = {
 
   // Diagnostics & Security
   checkConflicts: () => WailsApp.CheckConflicts(),
-  killConflicts: () => WailsApp.KillConflicts(),
   checkPrivileges: () => WailsApp.CheckPrivileges(),
   runDiagnostics: () => WailsApp.RunDiagnostics(),
   runDoctor: (mode: string) => WailsApp.RunDoctor(mode),
@@ -208,19 +203,15 @@ export const backendService = {
   openCurrentLogFile: () => WailsApp.OpenCurrentLogFile(),
   checkAllUpdates: () => WailsApp.CheckAllUpdates(),
   getSystemComponentState: () => WailsApp.GetSystemComponentState(),
-  rollbackEngineUpdate: () => WailsApp.RollbackEngineUpdate(),
   getAutoStartTaskInfo: () => WailsApp.GetAutoStartTaskInfo(),
 
   // Logs & Tools
   getLogs: () => WailsApp.GetLogs(),
   exportLogs: (content: string) => WailsApp.ExportLogs(content),
-  checkDiscordRunning: () => WailsApp.CheckDiscordRunning(),
   clearDiscordCache: (closeIfRunning: boolean = false) => WailsApp.ClearDiscordCache(closeIfRunning),
 
-  // Ping History
+  // Service health
   getLivePing: () => WailsApp.GetLivePing(),
-  savePingHistory: (latency: number, status: string) => WailsApp.SavePingHistory(latency, status),
-  loadPingHistory: () => WailsApp.LoadPingHistory(),
 
   // LUA Scripts
   loadCustomScript: () => WailsApp.LoadCustomScript(),

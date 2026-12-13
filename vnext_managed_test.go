@@ -362,6 +362,27 @@ func TestExperimentWhileManagedActiveIsRejected(t *testing.T) {
 	}
 }
 
+func TestStartEngineMissingCustomScriptPreservesManagedStrategy(t *testing.T) {
+	stubStartEngineRuntime(t)
+	defer engine.SetConfigDirForTest(t.TempDir())()
+	defer engine.GetLogger().Close()
+	service, executor, provider := appliedManagedVNextService(t)
+	app := NewApp()
+	app.ctx = t.Context()
+	app.manager = service.manager
+	app.vNextService = service
+	previous := appCheckAdminPrivileges
+	appCheckAdminPrivileges = func() (bool, error) { return true, nil }
+	defer func() { appCheckAdminPrivileges = previous }()
+	before := len(executor.calls)
+	if app.StartEngine(provider.Name(), "Custom Profile") == nil {
+		t.Fatal("missing script unexpectedly launched")
+	}
+	if !service.Status().Active || len(executor.calls) != before {
+		t.Fatalf("missing script displaced managed strategy: %v", executor.calls)
+	}
+}
+
 func TestStartEngineTakesOverActiveManagedVNext(t *testing.T) {
 	stubStartEngineRuntime(t)
 	engine.GetLogger()

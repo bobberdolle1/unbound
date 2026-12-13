@@ -5,17 +5,13 @@ import {engine} from '../models';
 
 export function AddAutoHostlistDomain(arg1:string,arg2:string):Promise<void>;
 
-export function AddDefenderExclusion():Promise<void>;
-
 export function ApplyAutoTuneVNextSelection(arg1:string):Promise<main.AutoTuneVNextManagedStatus>;
-
-export function AutoReconnectMonitor():Promise<void>;
 
 export function AutoTune():Promise<string>;
 
 export function AutoTuneVNext(arg1:string,arg2:Array<string>):Promise<main.AutoTuneVNextResult>;
 
-export function AutoTuneVNextServiceGraph(arg1:string):Promise<main.VNextServiceGraphResult>;
+export function AutoTuneVNextServiceGraph(arg1:string,arg2:string):Promise<main.VNextServiceGraphResult>;
 
 export function CancelAutoTune():Promise<void>;
 
@@ -27,8 +23,6 @@ export function CheckAllUpdates():Promise<engine.SystemUpdateOverview>;
 
 export function CheckConflicts():Promise<Array<string>>;
 
-export function CheckDiscordRunning():Promise<boolean|Array<string>>;
-
 export function CheckPrivileges():Promise<boolean>;
 
 export function ClearAutoHostlist():Promise<void>;
@@ -36,12 +30,6 @@ export function ClearAutoHostlist():Promise<void>;
 export function ClearAutoTuneVNextHistory():Promise<void>;
 
 export function ClearDiscordCache(arg1:boolean):Promise<engine.DiscordCacheCleanupResult>;
-
-export function DisableAutoStart():Promise<void>;
-
-export function EnableAutoStart():Promise<void>;
-
-export function EnableTCPTimestamps():Promise<void>;
 
 export function ExportLogs(arg1:string):Promise<boolean>;
 
@@ -93,17 +81,9 @@ export function GetSystemComponentState():Promise<engine.SystemComponentState>;
 
 export function HideWindowToTray():Promise<void>;
 
-export function IsAutoStartEnabled():Promise<boolean>;
-
-export function IsSecureDNSEnabled():Promise<boolean>;
-
-export function KillConflicts():Promise<void>;
-
-export function KillWinws2():Promise<void>;
+export function GetDNSStatus():Promise<string>;
 
 export function LoadCustomScript():Promise<string>;
-
-export function LoadPingHistory():Promise<Array<main.PingRecord>>;
 
 export function OpenCurrentLogFile():Promise<void>;
 
@@ -123,7 +103,7 @@ export function RevertAutoTuneVNext():Promise<main.AutoTuneVNextManagedStatus>;
 
 export function RevertAutoTuneVNextServiceGraph():Promise<void>;
 
-export function RollbackEngineUpdate():Promise<void>;
+export function RecoverDNS():Promise<void>;
 
 export function RunBypassComparison():Promise<engine.BypassComparisonResult>;
 
@@ -141,11 +121,7 @@ export function SaveCustomScript(arg1:string):Promise<void>;
 
 export function SaveDiscoveredProfile(arg1:string,arg2:engine.StrategyCandidate,arg3:string):Promise<void>;
 
-export function SavePingHistory(arg1:number,arg2:string):Promise<void>;
-
 export function SaveSettings(arg1:engine.Settings):Promise<void>;
-
-export function SetSecureDNS(arg1:boolean):Promise<void>;
 
 export function ShowFromTray():Promise<void>;
 
@@ -156,8 +132,6 @@ export function ShowWindowFromTray():Promise<void>;
 export function StartDoctor(arg1:string):Promise<engine.DoctorRunStart>;
 
 export function StartEngine(arg1:string,arg2:string):Promise<void>;
-
-export function StopAutoReconnect():Promise<void>;
 
 export function StopEngine():Promise<void>;
 

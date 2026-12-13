@@ -28,6 +28,19 @@ func TestSanitizeReportText(t *testing.T) {
 	}
 }
 
+func TestReportRedactsAllFieldsAndPreservesMeasurements(t *testing.T) {
+	dr := DoctorResult{ActiveProfile: `C:/Users/Real Name/folder`, ManualItems: []string{`/Users/userMac/Library`, `https://account:secret@service.example/path?key=private`, `127.0.0.1:8080 [2001:db8::1]:443`, `SSID="Private LAN"`, "Authorization: Bearer private", "12:04:23 HTTP 204"}}
+	md := dr.FormatMarkdownReport()
+	for _, s := range []string{"Real Name", "userMac", "account", "secret", "private", "127.0.0.1", "2001:db8", "Private LAN"} {
+		if strings.Contains(md, s) {
+			t.Fatalf("private value %q in report", s)
+		}
+	}
+	if !strings.Contains(md, "12:04:23 HTTP 204") || !strings.Contains(md, "https://service.example/path") || SanitizeReportText(md) != md {
+		t.Fatalf("measurement lost or filter not stable: %s", md)
+	}
+}
+
 func TestEvaluateGroupStatus(t *testing.T) {
 	// All PASS
 	gPass := []ProbeResult{
@@ -141,6 +154,13 @@ func TestFormatMarkdownReport(t *testing.T) {
 	}
 	if !strings.Contains(md, "YouTube 1080p playback check") {
 		t.Error("Missing manual checklist in report")
+	}
+}
+
+func TestNetworkToolsFromTasklistMatchesExactImagesOnce(t *testing.T) {
+	tools := networkToolsFromTasklist("\"NotXray.exe\",\"1\"\r\n\"xray.EXE\",\"2\"\r\n\"Xray.exe\",\"3\"\r\n\"Happ.exe\",\"4\"\r\n\"winws2.exe\",\"5\"\r\n\"other.exe\",\"winws.exe\"")
+	if len(tools) != 2 || tools[0] != "xray.exe" || tools[1] != "happ.exe" {
+		t.Fatalf("unexpected network tools: %v", tools)
 	}
 }
 

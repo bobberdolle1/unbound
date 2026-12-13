@@ -1,10 +1,10 @@
 # AutoTune vNext
 
-AutoTune vNext is the primary evidence-driven, bounded StrategyIR product flow. Legacy AutoTune remains an explicitly labeled compatibility path; `RunAutoTuneV3` behavior is unchanged.
+AutoTune vNext is the primary evidence-driven, bounded StrategyIR product flow. Named profile selection is available in the same dialog, including on macOS.
 
 ## Legacy and vNext
 
-Legacy AutoTune benchmarks named legacy profiles and selects by its score-oriented profile logic.
+Named profile selection (`--autotune`) stops at a healthy TLS baseline (`no_action_needed: true`, no winner). Otherwise a candidate must recover at least one target, meet the minimum success threshold and lose no previously reachable target. On Windows identical argument lists are measured once; all profile names remain selectable. A baseline without the UNBOUND engine still uses the current route, including any external VPN.
 
 vNext starts with explicit target evidence and only considers caller-supplied, validated StrategyIR candidates that Planner marks `ELIGIBLE`. It does not enumerate the legacy profile catalog, infer semantics from profile names, or treat a successful HTTP request alone as a bypass result.
 
@@ -98,7 +98,9 @@ macOS tpws uses SOCKS. The default direct Observatory dialer does not prove it t
 
 ## Product activation
 
-`App.AutoTuneVNext` and the explicit `--autotune-vnext` CLI experiment remain compatible with existing scripts. The primary GUI action is now **Автоподбор стратегии**; legacy AutoTune remains an explicit `Legacy AutoTune` compatibility action. Existing legacy settings and startup profiles are not interpreted as StrategyIR state.
+**Автоподбор стратегии** opens a single dialog. **Подобрать готовый профиль** runs the named profile benchmark. Existing legacy settings and startup profiles are not interpreted as StrategyIR state.
+
+`--autotune-vnext --service-preset youtube` previews the graph, restores the prior state and reports `strategy_id` on verified improvement. Pass that ID with `--apply-service-strategy ID --run-duration 5m` to repeat validation and temporarily run only this candidate. Temporary activation requires no saved managed strategy. After successful rollback the CLI reports `applied: false`. In the GUI, **Перепроверить и применить стратегию** revalidates before saving the selection.
 
 An experiment can issue an in-memory, random, single-use Apply capability only when its final result is `COMPLETED_SELECTED`, `state_restored=true`, and the selected candidate itself is `VERIFIED_FIXED`. The capability identifies backend-owned logical target, strategy ID, fingerprint, backend, and expiry. The UI never supplies executable arguments, capture filters, target edge, backend, strategy ID, or fingerprint as Apply authority.
 

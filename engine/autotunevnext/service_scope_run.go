@@ -103,6 +103,10 @@ func RunServiceScope(ctx context.Context, request Request, scope ServiceScopeSna
 			return result
 		}
 	}
+	if ctx.Err() != nil {
+		result.Status = StatusCancelled
+		return result
+	}
 	selectServiceScopeCandidate(&result)
 	if result.SelectedStrategyID != "" {
 		result.Status = StatusCompletedSelected

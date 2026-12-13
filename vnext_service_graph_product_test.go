@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net"
 	"os"
 	"path/filepath"
@@ -24,6 +25,7 @@ import (
 func TestSaveSettingsDoesNotClobberOSDNSWhenUnchanged(t *testing.T) {
 	restoreDir := engine.SetConfigDirForTest(t.TempDir())
 	defer restoreDir()
+	defer engine.GetLogger().Close()
 
 	prevSetDNS := appSetSecureDNS
 	var dnsCalls []bool
@@ -85,59 +87,6 @@ func TestSaveSettingsDoesNotClobberOSDNSWhenUnchanged(t *testing.T) {
 	}
 	if !slices.Equal(dnsCalls, []bool{true, false}) {
 		t.Fatalf("expected [true, false], got %v", dnsCalls)
-	}
-}
-
-func TestKillConflictsReportsSkippedExternalVPNsHonestly(t *testing.T) {
-	prevResolve := appResolveConflicts
-	defer func() { appResolveConflicts = prevResolve }()
-
-	var emitted []struct {
-		event string
-		data  []interface{}
-	}
-	notifMgr := engine.GetNotificationManager()
-	notifMgr.Initialize(context.Background(), func(_ context.Context, name string, data ...interface{}) {
-		emitted = append(emitted, struct {
-			event string
-			data  []interface{}
-		}{event: name, data: data})
-	})
-	defer notifMgr.Initialize(nil, nil)
-
-	app := NewApp()
-	app.ctx = context.Background()
-
-	// Case 1: Non-killable external VPNs remain active -> Warning notification naming skipped VPNs
-	appResolveConflicts = func() ([]string, error) {
-		return []string{"Sing-Box Proxy", "Cloudflare WARP"}, nil
-	}
-	if err := app.KillConflicts(); err != nil {
-		t.Fatalf("KillConflicts with skipped VPNs: %v", err)
-	}
-	if len(emitted) != 1 {
-		t.Fatalf("expected 1 notification, got %d", len(emitted))
-	}
-	payloadJSON, _ := json.Marshal(emitted[0].data)
-	text := string(payloadJSON)
-	if !strings.Contains(text, "Sing-Box Proxy") || !strings.Contains(text, "Cloudflare WARP") || strings.Contains(text, "Все конфликтующие процессы") {
-		t.Fatalf("notification lied or omitted skipped VPNs: %s", text)
-	}
-
-	// Case 2: Zero skipped VPNs -> Success notification
-	emitted = nil
-	appResolveConflicts = func() ([]string, error) {
-		return nil, nil
-	}
-	if err := app.KillConflicts(); err != nil {
-		t.Fatalf("KillConflicts clean: %v", err)
-	}
-	if len(emitted) != 1 {
-		t.Fatalf("expected 1 success notification, got %d", len(emitted))
-	}
-	payloadJSON, _ = json.Marshal(emitted[0].data)
-	if !strings.Contains(string(payloadJSON), "Конфликты устранены") {
-		t.Fatalf("unexpected success notification: %s", payloadJSON)
 	}
 }
 
@@ -321,13 +270,11 @@ func (o *serviceGraphDynamicObserver) Observe(_ context.Context, rawURL string, 
 	if len(opts.ResolvedIP) > 0 {
 		ip = opts.ResolvedIP.String()
 	}
-	if strings.Contains(rawURL, "cloudflare.com") || o.alwaysHealthy {
-		res := managedVNextObservationAt(true, ip)
-		res.Target.URL = rawURL
-		return res, nil
-	}
-	res := managedVNextObservationAt(o.graphExec.alive, ip)
+	healthy := rawURL == productVNextDefaultControl.Target || o.alwaysHealthy || o.graphExec.alive
+	res := managedVNextObservationAt(healthy, ip)
 	res.Target.URL = rawURL
+	res.Platform = "test/amd64"
+	res.NetworkContext.NetworkLabel = opts.NetworkLabel
 	return res, nil
 }
 
@@ -377,6 +324,7 @@ func newServiceGraphTestApp(t *testing.T, alwaysHealthy bool) (*App, *fakeGraphE
 func TestAutoTuneVNextServicePresetsAndExecutionLifecycle(t *testing.T) {
 	restoreDir := engine.SetConfigDirForTest(t.TempDir())
 	defer restoreDir()
+	defer engine.GetLogger().Close()
 
 	app, graphExec := newServiceGraphTestApp(t, false)
 
@@ -398,7 +346,7 @@ func TestAutoTuneVNextServicePresetsAndExecutionLifecycle(t *testing.T) {
 	}
 
 	// 2. Invalid preset rejected cleanly
-	badRes, err := app.AutoTuneVNextServiceGraph("unknown-service")
+	badRes, err := app.AutoTuneVNextServiceGraph("unknown-service", "")
 	if err == nil || badRes.Status != string(autotunevnext.StatusPreflightFailed) || badRes.Applied {
 		t.Fatalf("expected invalid preset error, got res=%+v err=%v", badRes, err)
 	}
@@ -418,7 +366,23 @@ func TestAutoTuneVNextServicePresetsAndExecutionLifecycle(t *testing.T) {
 	}
 	defer func() { appRuntimeEventsEmit = prevEmit }()
 
-	res, err := app.AutoTuneVNextServiceGraph("youtube")
+	invalid, err := app.AutoTuneVNextServiceGraph("youtube", "unknown")
+	if err != nil || invalid.Status != string(autotunevnext.StatusPreflightFailed) || len(graphExec.calls) != 0 {
+		t.Fatalf("invalid selection changed runtime: %+v %v", invalid, err)
+	}
+	preview, err := app.AutoTuneVNextServiceGraph("youtube", "")
+	if err != nil || preview.Applied || preview.StrategyID == "" || graphExec.alive || graphExec.saw("commit") || app.GetAutoTuneVNextManagedStatus().Active {
+		t.Fatalf("unsafe preview: %+v %v", preview, err)
+	}
+	if _, ok, err := loadVNextGraphState(); err != nil || ok {
+		t.Fatalf("preview persisted graph intent: %v %v", ok, err)
+	}
+	progressEvents = nil
+	graphExec.calls = nil
+	res, err := app.AutoTuneVNextServiceGraph("youtube", preview.StrategyID)
+	if res.StrategyID != preview.StrategyID || !graphExec.saw("deactivate") || !graphExec.saw("commit") {
+		t.Fatalf("selection was not revalidated and committed: %+v %v", res, graphExec.calls)
+	}
 	if err != nil {
 		t.Fatalf("AutoTuneVNextServiceGraph(youtube): %v", err)
 	}
@@ -486,9 +450,10 @@ func TestAutoTuneVNextServicePresetsAndExecutionLifecycle(t *testing.T) {
 func TestAutoTuneVNextServiceGraphNoActionNeededWhenDirectlyReachable(t *testing.T) {
 	restoreDir := engine.SetConfigDirForTest(t.TempDir())
 	defer restoreDir()
+	defer engine.GetLogger().Close()
 
 	app, graphExec := newServiceGraphTestApp(t, true)
-	res, err := app.AutoTuneVNextServiceGraph("discord")
+	res, err := app.AutoTuneVNextServiceGraph("discord", "")
 	if err != nil {
 		t.Fatalf("AutoTuneVNextServiceGraph(discord): %v", err)
 	}
@@ -550,7 +515,7 @@ func TestCancelAutoTuneVNextReturnsBooleanAndCancelsSingleAndGraphRuns(t *testin
 
 	graphDone := make(chan VNextServiceGraphResult, 1)
 	go func() {
-		res, _ := graphApp.AutoTuneVNextServiceGraph("youtube")
+		res, _ := graphApp.AutoTuneVNextServiceGraph("youtube", "")
 		graphDone <- res
 	}()
 	waitForProductVNextStart(t, graphStarted)
@@ -624,7 +589,45 @@ func TestAutoTuneVNextProgressNilContextNeverPanicsAndEmitsStagesWhenPresent(t *
 	}
 }
 
+func TestServiceGraphRechecksSelectionAfterRouteRecovers(t *testing.T) {
+	defer engine.SetConfigDirForTest(t.TempDir())()
+	defer engine.GetLogger().Close()
+	app, exec := newServiceGraphTestApp(t, false)
+	preview, err := app.AutoTuneVNextServiceGraph("youtube", "")
+	if err != nil || preview.StrategyID == "" {
+		t.Fatalf("preview: %+v %v", preview, err)
+	}
+	app.vNextService.deps.observer = &serviceGraphDynamicObserver{graphExec: exec, alwaysHealthy: true}
+	res, err := app.AutoTuneVNextServiceGraph("youtube", preview.StrategyID)
+	if err != nil || res.Applied || res.Status != string(autotunevnext.StatusCompletedNoActionNeeded) || exec.saw("commit") {
+		t.Fatalf("stale selection was not discarded: %+v %v", res, err)
+	}
+}
+
+func TestServiceGraphBaselineCleanupFailureBlocksSelection(t *testing.T) {
+	defer engine.SetConfigDirForTest(t.TempDir())()
+	defer engine.GetLogger().Close()
+	app, exec := newServiceGraphTestApp(t, true)
+	exec.deactivateErr = errors.New("stop refused")
+	res, err := app.AutoTuneVNextServiceGraph("youtube", "")
+	if err != nil || res.Status != string(autotunevnext.StatusStateRestoreFailed) || res.Applied || !exec.saw("verify_restored") || exec.saw("activate") {
+		t.Fatalf("cleanup failure hidden: %+v %v %v", res, err, exec.calls)
+	}
+}
+
 func TestValidateAutoTuneVNextCLIOptions(t *testing.T) {
+	catalog, err := productionVNextStrategyCatalog("www.youtube.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := catalog[0].ID
+	if err := validateServiceApply(true, "youtube", id, time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	if validateServiceApply(true, "youtube", id, 0) == nil || validateServiceApply(true, "", id, time.Minute) == nil ||
+		validateServiceApply(false, "youtube", id, time.Minute) == nil || validateServiceApply(true, "youtube", "unknown", time.Minute) == nil {
+		t.Fatal("unsafe temporary service activation accepted")
+	}
 	if err := validateAutoTuneVNextCLIOptions(false, true, "", "youtube"); err != nil {
 		t.Fatalf("youtube preset rejected: %v", err)
 	}

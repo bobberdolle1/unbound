@@ -3,17 +3,21 @@ package engine
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
+	"unbound/engine/customlua"
 	"unbound/engine/providers"
 )
 
 type AutoTuneResult struct {
 	ProfileName           string                  `json:"winner"`
+	NoActionNeeded        bool                    `json:"no_action_needed"`
 	Success               bool                    `json:"success"`
 	Score                 int                     `json:"winner_score"`
 	Latency               time.Duration           `json:"latency"`
@@ -159,10 +163,29 @@ type AutoTuneOptions struct {
 	Probe               AutoTuneProbe
 	ProbeTimeout        time.Duration
 	StabilizationDelay  time.Duration
-	CleanupDelay        time.Duration
 	MinimumOK           int
-	AllowPartial        bool
 	TCPTimestampsActive *bool
+	current             map[string]TargetStatus
+}
+
+// MeasureCurrent records what the running profile already provides, before
+// stopping it. A faster candidate may not trade away a working target.
+func (o *AutoTuneOptions) MeasureCurrent(ctx context.Context) (allAvailable bool, err error) {
+	o.current = runAutoTuneProbes(ctx, *o)
+	return len(o.Targets) > 0 && countStatusesOK(o.current) == len(o.Targets), ctx.Err()
+}
+
+func improvesCurrent(current, candidate map[string]TargetStatus) bool {
+	recovered := false
+	for name, before := range current {
+		if before.OK && !candidate[name].OK {
+			return false
+		}
+		if !before.OK && candidate[name].OK {
+			recovered = true
+		}
+	}
+	return recovered
 }
 
 func DefaultAutoTuneOptions() AutoTuneOptions {
@@ -171,7 +194,6 @@ func DefaultAutoTuneOptions() AutoTuneOptions {
 		Probe:              defaultAutoTuneProbe,
 		ProbeTimeout:       5 * time.Second,
 		StabilizationDelay: 2 * time.Second,
-		CleanupDelay:       1500 * time.Millisecond,
 		MinimumOK:          2,
 	}
 }
@@ -183,57 +205,56 @@ func DefaultAutoTuneOptions() AutoTuneOptions {
 // args are used verbatim — its whole purpose is desyncing that traffic.
 func RegisterWindowsProfileCatalog(registrar interface{ RegisterProfile(string, []string) }, luaDir string) []Profile {
 	listsDir, _ := GetListsDir()
-	catalog := append(GetProfiles(luaDir), GetAdvancedProfiles(luaDir)...)
-	profiles := make([]Profile, 0, len(catalog)+1)
-	registered := make(map[string]struct{}, len(catalog)+1)
-	for _, profile := range catalog {
-		if _, exists := registered[profile.Name]; exists {
-			continue
-		}
-		args := steamSafeArgs(profile.Args, listsDir)
-		registrar.RegisterProfile(profile.Name, args)
-		registered[profile.Name] = struct{}{}
-		profiles = append(profiles, Profile{Name: profile.Name, Args: args})
-	}
-	for _, profile := range GetGamesSteamProfiles() {
-		if _, exists := registered[profile.Name]; exists {
-			continue
-		}
+	profiles := windowsBuiltins(luaDir, listsDir)
+	for _, profile := range profiles {
 		registrar.RegisterProfile(profile.Name, profile.Args)
-		registered[profile.Name] = struct{}{}
-		profiles = append(profiles, profile)
 	}
-
-	// Adaptive (Experimental) circular profile
-	adaptiveProfile := GetAdaptiveProfile(luaDir, listsDir)
-	if _, exists := registered[adaptiveProfile.Name]; !exists {
-		registrar.RegisterProfile(adaptiveProfile.Name, adaptiveProfile.Args)
-		registered[adaptiveProfile.Name] = struct{}{}
-		profiles = append(profiles, adaptiveProfile)
-	}
-
-	// AutoHostlist (Dynamic Detection) profile
-	autoHostlistProf := GetAutoHostlistProfile(listsDir)
-	if _, exists := registered[autoHostlistProf.Name]; !exists {
-		registrar.RegisterProfile(autoHostlistProf.Name, autoHostlistProf.Args)
-		registered[autoHostlistProf.Name] = struct{}{}
-		profiles = append(profiles, autoHostlistProf)
-	}
-
-	// Saved discovered profiles from Strategy Lab
 	if discovered, err := LoadDiscoveredProfiles(); err == nil {
 		for _, dp := range discovered {
-			if _, exists := registered[dp.Name]; !exists && (len(dp.Args) > 0 || len(dp.CandidateArgs) > 0) {
-				effectiveArgs := BuildDiscoveredProfileRuntimeArgs(dp, listsDir)
-				registrar.RegisterProfile(dp.Name, effectiveArgs)
-				registered[dp.Name] = struct{}{}
-				profiles = append(profiles, Profile{Name: dp.Name, Args: effectiveArgs})
+			if reservedName(profiles, dp.Name) || (len(dp.Args) == 0 && len(dp.CandidateArgs) == 0) {
+				continue
 			}
+			args := BuildDiscoveredProfileRuntimeArgs(dp, listsDir)
+			registrar.RegisterProfile(dp.Name, args)
+			profiles = append(profiles, Profile{Name: dp.Name, Args: args})
 		}
 	}
 	return profiles
 }
 
+func windowsBuiltins(luaDir, listsDir string) []Profile {
+	profiles := append(GetProfiles(luaDir), GetAdvancedProfiles(luaDir)...)
+	for i := range profiles {
+		profiles[i].Args = steamSafeArgs(profiles[i].Args, listsDir)
+	}
+	profiles = append(profiles, GetGamesSteamProfiles()...)
+	return append(profiles, GetAdaptiveProfile(luaDir, listsDir), GetAutoHostlistProfile(listsDir))
+}
+
+func reservedName(profiles []Profile, name string) bool {
+	name = strings.TrimSpace(name)
+	return strings.EqualFold(name, customlua.Profile) || slices.ContainsFunc(profiles, func(p Profile) bool {
+		return strings.EqualFold(p.Name, name)
+	})
+}
+
+// Keep all names registered, but benchmark identical effective argument lists
+// only once. Native catalogs expose names without arguments, not aliases.
+func uniqueBenchmarkProfiles(profiles []Profile) []Profile {
+	unique := profiles[:0]
+	for _, p := range profiles {
+		if len(p.Args) > 0 && slices.ContainsFunc(unique, func(prev Profile) bool {
+			return slices.Equal(prev.Args, p.Args)
+		}) {
+			continue
+		}
+		unique = append(unique, p)
+	}
+	clear(profiles[len(unique):])
+	return unique
+}
+
+// PrepareAutoTuneProfiles registers the Windows catalog on the temporary
 // benchmark provider. Linux and macOS providers already own native catalogs,
 // so importing Windows winws2 arguments into those backends would be invalid.
 func PrepareAutoTuneProfiles(provider providers.BypassProvider, luaDir string) []Profile {
@@ -242,7 +263,7 @@ func PrepareAutoTuneProfiles(provider providers.BypassProvider, luaDir string) [
 		if !ok {
 			return nil
 		}
-		return RegisterWindowsProfileCatalog(registrar, luaDir)
+		return uniqueBenchmarkProfiles(RegisterWindowsProfileCatalog(registrar, luaDir))
 	}
 
 	names := provider.GetProfiles()
@@ -285,6 +306,13 @@ func validateAutoTuneProviderStopped(provider providers.BypassProvider) error {
 	return nil
 }
 
+func stopAutoTuneProvider(provider providers.BypassProvider) error {
+	if err := provider.Stop(); err != nil {
+		return err
+	}
+	return validateAutoTuneProviderStopped(provider)
+}
+
 func autoTuneLifecycleError(execution *AutoTuneResult, operation string, err error) (*AutoTuneResult, error) {
 	execution.LifecycleFailures++
 	execution.ErrorCategory = "AUTOTUNE_LIFECYCLE_FAILURE"
@@ -325,7 +353,7 @@ func RunAutoTuneV3(ctx context.Context, provider providers.BypassProvider, profi
 		return autoTuneLifecycleError(&execution, "validate clean baseline", err)
 	}
 	if progressFn != nil {
-		progressFn(0, len(profiles), "Baseline", 0, len(options.Targets), "Проверяем соединение без обхода...")
+		progressFn(0, len(profiles), "Baseline", 0, len(options.Targets), "Проверяем TLS без движка UNBOUND на текущем маршруте...")
 	}
 	baseline := runAutoTuneProbes(ctx, options)
 	if err := ctx.Err(); err != nil {
@@ -342,11 +370,18 @@ func RunAutoTuneV3(ctx context.Context, provider providers.BypassProvider, profi
 	baselineAvailable := countStatusesOK(baseline)
 	logger.Infof("AutoTune", "Baseline: %d/%d targets available", baselineAvailable, len(options.Targets))
 
+	execution.Baseline = baseline
+	execution.BaselineAvailable = baselineAvailable
+	if baselineAvailable == len(options.Targets) {
+		execution.Completed = true
+		execution.NoActionNeeded = true
+		execution.Explanation = fmt.Sprintf("Все TLS-проверки (%d/%d) прошли без движка UNBOUND на текущем маршруте. Смена профиля не требуется.", baselineAvailable, len(options.Targets))
+		return &execution, nil
+	}
+
 	var bestResult *AutoTuneResult
 	var runnerUp *AutoTuneResult
-	var bestPartial *AutoTuneResult
 	skippedProfiles := make(map[string]string)
-	execution.Baseline = baseline
 	timestampsActive := true
 	if options.TCPTimestampsActive != nil {
 		timestampsActive = *options.TCPTimestampsActive
@@ -377,27 +412,25 @@ func RunAutoTuneV3(ctx context.Context, provider providers.BypassProvider, profi
 		if err := provider.Start(ctx, profile.Name); err != nil {
 			execution.ProfilesFailedToStart++
 			logger.Errorf("AutoTune", "Profile %s lifecycle start failure: %v", profile.Name, err)
-			return autoTuneLifecycleError(&execution, fmt.Sprintf("start %q", profile.Name), err)
+			return autoTuneLifecycleError(&execution, fmt.Sprintf("start %q", profile.Name), errors.Join(err, stopAutoTuneProvider(provider)))
 		}
 		if err := validateAutoTuneProviderRunning(provider, profile.Name); err != nil {
-			_ = provider.Stop()
-			return autoTuneLifecycleError(&execution, fmt.Sprintf("validate start %q", profile.Name), err)
+			return autoTuneLifecycleError(&execution, fmt.Sprintf("validate start %q", profile.Name), errors.Join(err, stopAutoTuneProvider(provider)))
 		}
 
 		if err := waitAutoTune(ctx, options.StabilizationDelay); err != nil {
-			_ = provider.Stop()
+			if stopErr := stopAutoTuneProvider(provider); stopErr != nil {
+				return autoTuneLifecycleError(&execution, fmt.Sprintf("stop %q after cancellation", profile.Name), errors.Join(err, stopErr))
+			}
 			return nil, err
 		}
 		if err := validateAutoTuneProviderRunning(provider, profile.Name); err != nil {
-			_ = provider.Stop()
-			return autoTuneLifecycleError(&execution, fmt.Sprintf("validate active %q", profile.Name), err)
+			return autoTuneLifecycleError(&execution, fmt.Sprintf("validate active %q", profile.Name), errors.Join(err, stopAutoTuneProvider(provider)))
 		}
 		statuses := runAutoTuneProbes(ctx, options)
-		if stopErr := provider.Stop(); stopErr != nil {
-			return autoTuneLifecycleError(&execution, fmt.Sprintf("stop %q", profile.Name), stopErr)
-		}
-		if err := validateAutoTuneProviderStopped(provider); err != nil {
-			return autoTuneLifecycleError(&execution, fmt.Sprintf("validate stop %q", profile.Name), err)
+		activeErr := validateAutoTuneProviderRunning(provider, profile.Name)
+		if err := errors.Join(activeErr, stopAutoTuneProvider(provider)); err != nil {
+			return autoTuneLifecycleError(&execution, fmt.Sprintf("finish %q", profile.Name), err)
 		}
 		execution.ProfilesCompleted++
 		if err := ctx.Err(); err != nil {
@@ -414,47 +447,29 @@ func RunAutoTuneV3(ctx context.Context, provider providers.BypassProvider, profi
 		}
 
 		result := scoreAutoTuneProfile(profile.Name, statuses, baseline, options.Targets, options.MinimumOK)
+		if req.TCPTimestamps == TimestampsRecommended && !timestampsActive {
+			result.Score -= 5
+			result.CapabilityWarnings = append(result.CapabilityWarnings, "TCP timestamps are disabled; strategy may be less effective")
+		}
 		okCount := countStatusesOK(statuses)
 		logger.Infof("AutoTune", "%s: %d/%d OK, recovered=%d, regressed=%d, score=%d", profile.Name, okCount, len(options.Targets), result.RecoveredTargets, result.RegressedTargets, result.Score)
 		if progressFn != nil {
 			progressFn(step, len(profiles), profile.Name, okCount, len(options.Targets), fmt.Sprintf("%s: %d/%d OK, +%d восстановлено, -%d регрессий (счёт %d)", profile.Name, okCount, len(options.Targets), result.RecoveredTargets, result.RegressedTargets, result.Score))
 		}
-		if result.Success {
+		if result.Success && (options.current == nil || improvesCurrent(options.current, statuses)) {
 			if bestResult == nil || betterAutoTuneResult(result, bestResult) {
 				runnerUp = bestResult
 				bestResult = result
 			} else if runnerUp == nil || betterAutoTuneResult(result, runnerUp) {
 				runnerUp = result
 			}
-		} else if result.RegressedTargets == 0 {
-			if bestPartial == nil || result.Score > bestPartial.Score {
-				bestPartial = result
-			}
-		}
-		if req.TCPTimestamps == TimestampsRecommended && !timestampsActive {
-			result.Score -= 5
-			result.CapabilityWarnings = append(result.CapabilityWarnings, "TCP timestamps are disabled; strategy may be less effective")
 		}
 	}
 
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if bestResult == nil {
-		if bestPartial != nil && countStatusesOK(bestPartial.Results) >= options.MinimumOK {
-			bestPartial.BaselineAvailable = baselineAvailable
-			bestPartial.RequirementsMet = true
-			bestPartial.SkippedProfiles = skippedProfiles
-			bestPartial.Explanation = fmt.Sprintf("Выбран лучший профиль без регрессий: «%s» (%d/%d доступно)",
-				bestPartial.ProfileName, countStatusesOK(bestPartial.Results), len(options.Targets))
-			logger.Infof("AutoTune", "Best working profile selected: %s (score=%d, %d/%d OK)",
-				bestPartial.ProfileName, bestPartial.Score, countStatusesOK(bestPartial.Results), len(options.Targets))
-			notifMgr.Success("AutoTune завершён", fmt.Sprintf("Лучший профиль: %s", bestPartial.ProfileName))
-			bestPartial.Completed = true
-			bestPartial.ProfilesTotal = execution.ProfilesTotal
-			bestPartial.ProfilesAttempted = execution.ProfilesAttempted
-			bestPartial.ProfilesCompleted = execution.ProfilesCompleted
-			bestPartial.ProfilesFailedToStart = execution.ProfilesFailedToStart
-			bestPartial.LifecycleFailures = execution.LifecycleFailures
-			return bestPartial, nil
-		}
 		logger.Error("AutoTune", "No profile improved connectivity without regressions")
 		notifMgr.Error("AutoTune не удался", "Рабочий профиль не найден; подробности сохранены в журнале")
 		return nil, fmt.Errorf("no profile improved connectivity without regressions")
@@ -462,14 +477,13 @@ func RunAutoTuneV3(ctx context.Context, provider providers.BypassProvider, profi
 	if runnerUp != nil && runnerUp.ProfileName != bestResult.ProfileName {
 		bestResult.AlternativeProfile = runnerUp.ProfileName
 	}
-	bestResult.Explanation = fmt.Sprintf("Все проверки пройдены (%d/%d). Выбран профиль с наименьшей агрессивностью.",
-		countStatusesOK(bestResult.Results), len(options.Targets))
+	bestResult.Explanation = fmt.Sprintf("TLS: доступно %d/%d, восстановлено %d, регрессий нет.",
+		countStatusesOK(bestResult.Results), len(options.Targets), bestResult.RecoveredTargets)
 
 	bestResult.SkippedProfiles = skippedProfiles
 	bestResult.RequirementsMet = true
 	bestResult.BaselineAvailable = baselineAvailable
 	logger.Infof("AutoTune", "Winner: %s (score=%d, recovered=%d, latency=%dms)", bestResult.ProfileName, bestResult.Score, bestResult.RecoveredTargets, bestResult.Latency.Milliseconds())
-	notifMgr.Success("AutoTune завершён", fmt.Sprintf("Лучший профиль: %s", bestResult.ProfileName))
 	bestResult.Completed = true
 	bestResult.ProfilesTotal = execution.ProfilesTotal
 	bestResult.ProfilesAttempted = execution.ProfilesAttempted
@@ -521,13 +535,9 @@ func scoreAutoTuneProfile(profileName string, statuses, baseline map[string]Targ
 	}
 	okCount := 0
 	totalLatency := time.Duration(0)
-	baselineFailures := 0
 	for _, target := range targets {
 		status := statuses[target.Name]
 		base := baseline[target.Name]
-		if !base.OK {
-			baselineFailures++
-		}
 		if status.OK {
 			okCount++
 			totalLatency += status.Latency
@@ -554,8 +564,7 @@ func scoreAutoTuneProfile(profileName string, statuses, baseline map[string]Targ
 	if okCount > 0 {
 		result.Latency = totalLatency / time.Duration(okCount)
 	}
-	improvedWhenNeeded := baselineFailures == 0 || result.RecoveredTargets > 0
-	result.Success = okCount >= minimumOK && result.RegressedTargets == 0 && improvedWhenNeeded
+	result.Success = okCount >= minimumOK && result.RegressedTargets == 0 && result.RecoveredTargets > 0
 	return result
 }
 

@@ -31,6 +31,7 @@ type VNextServiceGraphResult struct {
 	Hosts         []string `json:"hosts"`
 	VerifiedHosts []string `json:"verified_hosts"`
 	Applied       bool     `json:"applied"`
+	StrategyID    string   `json:"strategy_id,omitempty"`
 	Summary       string   `json:"summary"`
 	Errors        []string `json:"errors"`
 }
@@ -372,12 +373,10 @@ func checkDirectGraphBaseline(
 	defer func() {
 		rctx, rcancel := context.WithTimeout(context.WithoutCancel(ctx), autotunevnext.ManagedCleanupTimeout)
 		defer rcancel()
-		_ = executor.Deactivate(rctx)
-		if rErr := executor.Restore(rctx, snapshot); rErr != nil && err == nil {
-			err = fmt.Errorf("RESTORE_FAILED: %w", rErr)
-		}
-		if vErr := executor.VerifyRestored(rctx, snapshot); vErr != nil && err == nil {
-			err = fmt.Errorf("RESTORE_VERIFY_FAILED: %w", vErr)
+		cleanup := errors.Join(executor.Deactivate(rctx), executor.Restore(rctx, snapshot), executor.VerifyRestored(rctx, snapshot))
+		if cleanup != nil {
+			allReachable = false
+			err = errors.Join(autotunevnext.ErrManagedStateRestoreFailed, err, cleanup)
 		}
 	}()
 	if err := executor.EstablishDirect(ctx, snapshot); err != nil {
@@ -415,11 +414,11 @@ func graphFailureResult(presetID string, hosts []string, status string, summary 
 	}
 }
 
-// RunServiceGraph executes bounded multi-host ServiceGraph discovery, live
-// validation, and managed activation for a built-in preset ("youtube" | "discord").
+// RunServiceGraph previews by default. An explicit strategy ID restricts the
+// fresh experiment to that candidate; no fallback may be committed.
 func (s *productVNextService) RunServiceGraph(
 	ctx context.Context,
-	presetID string,
+	presetID, applyStrategyID string,
 	onProgress func(VNextProgressEvent),
 ) (VNextServiceGraphResult, error) {
 	tracker := newVNextProgressTracker(onProgress)
@@ -458,7 +457,7 @@ func (s *productVNextService) RunServiceGraph(
 	graphRuntime, err := s.deps.newGraphRuntime(adapter, s.assets, logProductVNextPhysicalEvent)
 	if err != nil {
 		if errors.Is(err, errVNextMeasurementPathUnsupported) {
-			return graphFailureResult(preset.ID, hosts, string(autotunevnext.StatusPreflightFailed), "На macOS режим прозрачного захвата пакетов vNext не поддерживается (используйте Strategy Lab или Legacy AutoTune).", "MEASUREMENT_PATH_UNSUPPORTED"), nil
+			return graphFailureResult(preset.ID, hosts, string(autotunevnext.StatusPreflightFailed), "На macOS используйте подбор готового профиля tpws.", "MEASUREMENT_PATH_UNSUPPORTED"), nil
 		}
 		return graphFailureResult(preset.ID, hosts, string(autotunevnext.StatusPreflightFailed), "Среда выполнения графа недоступна.", "PRODUCT_RUNTIME_UNAVAILABLE"), nil
 	}
@@ -474,7 +473,14 @@ func (s *productVNextService) RunServiceGraph(
 		return graphFailureResult(preset.ID, hosts, string(autotunevnext.StatusPreflightFailed), "Ошибка конфигурации контрольного узла.", "INVALID_CONTROL"), nil
 	}
 
-	tracker.emit("baseline", "Разрешение хостов сервиса и проверка прямого доступа...", 25)
+	sampleCatalog, err := productionVNextStrategyCatalog(preset.Nodes[0].Host)
+	if err != nil {
+		return graphFailureResult(preset.ID, hosts, string(autotunevnext.StatusPreflightFailed), "Каталог стратегий недоступен.", "PRODUCT_CATALOG_INVALID"), nil
+	}
+	if applyStrategyID != "" && indexOfCatalogStrategy(sampleCatalog, applyStrategyID) < 0 {
+		return graphFailureResult(preset.ID, hosts, string(autotunevnext.StatusPreflightFailed), "Стратегия отсутствует в каталоге.", "UNKNOWN_STRATEGY"), nil
+	}
+	tracker.emit("baseline", "Проверка узлов без движка UNBOUND на текущем маршруте...", 25)
 	resolvedNodes, err := s.resolveGraphNodeScopes(opCtx, preset)
 	if err != nil {
 		if opCtx.Err() != nil {
@@ -484,10 +490,13 @@ func (s *productVNextService) RunServiceGraph(
 	}
 
 	allDirectReachable, baselineErr := checkDirectGraphBaseline(opCtx, graphRuntime.executor, s.deps.observer, resolvedNodes)
+	if errors.Is(baselineErr, autotunevnext.ErrManagedStateRestoreFailed) {
+		return graphFailureResult(preset.ID, hosts, string(autotunevnext.StatusStateRestoreFailed), "Не удалось восстановить исходное состояние после базовой проверки.", "STATE_RESTORE_FAILED"), nil
+	}
+	if opCtx.Err() != nil {
+		return graphFailureResult(preset.ID, hosts, string(autotunevnext.StatusCancelled), "Автоподбор графа сервиса отменён.", "CANCELLED"), nil
+	}
 	if baselineErr != nil {
-		if opCtx.Err() != nil {
-			return graphFailureResult(preset.ID, hosts, string(autotunevnext.StatusCancelled), "Автоподбор графа сервиса отменён.", "CANCELLED"), nil
-		}
 		return graphFailureResult(preset.ID, hosts, string(autotunevnext.StatusInconclusive), "Не удалось выполнить базовую проверку узлов сервиса.", baselineErr.Error()), nil
 	}
 	if allDirectReachable {
@@ -497,16 +506,12 @@ func (s *productVNextService) RunServiceGraph(
 			Hosts:         append([]string{}, hosts...),
 			VerifiedHosts: append([]string{}, hosts...),
 			Applied:       false,
-			Summary:       "Все хосты сервиса доступны напрямую. Изменения не требуются.",
+			Summary:       "Все проверенные узлы доступны без движка UNBOUND на текущем маршруте. Изменения не требуются.",
 			Errors:        []string{},
 		}, nil
 	}
 
-	tracker.emit("diagnosis", "Обнаружена блокировка узлов сервиса; анализ маршрута...", 40)
-	sampleCatalog, err := productionVNextStrategyCatalog(preset.Nodes[0].Host)
-	if err != nil {
-		return graphFailureResult(preset.ID, hosts, string(autotunevnext.StatusPreflightFailed), "Каталог стратегий недоступен.", "PRODUCT_CATALOG_INVALID"), nil
-	}
+	tracker.emit("diagnosis", "Часть проверок не прошла; сравниваем результаты...", 40)
 
 	tracker.emit("planning", "Подбор и тестирование мульти-хост стратегий...", 55)
 	hostByNodeID := make(map[string]string, len(preset.Nodes))
@@ -515,11 +520,14 @@ func (s *productVNextService) RunServiceGraph(
 	}
 
 	var bestVerifiedHosts []string
-	lastStatus := string(autotunevnext.ServiceGraphStillFailing)
+	lastStatus := string(autotunevnext.ServiceGraphInconclusive)
 	var candidateErrors []string
 	var winner *compiledServiceGraphCandidate
 
-	for idx := range sampleCatalog {
+	for idx, strategy := range sampleCatalog {
+		if applyStrategyID != "" && strategy.ID != applyStrategyID {
+			continue
+		}
 		if opCtx.Err() != nil {
 			return graphFailureResult(preset.ID, hosts, string(autotunevnext.StatusCancelled), "Автоподбор графа сервиса отменён.", "CANCELLED"), nil
 		}
@@ -536,28 +544,28 @@ func (s *productVNextService) RunServiceGraph(
 			Backend:      graphRuntime.backend,
 			NetworkLabel: "product-autotune-vnext-graph",
 		}, graphRuntime.executor, s.deps.observer)
+		if errors.Is(expErr, autotunevnext.ErrManagedStateRestoreFailed) {
+			return graphFailureResult(preset.ID, hosts, string(autotunevnext.StatusStateRestoreFailed), "Критическая ошибка восстановления исходного состояния.", "STATE_RESTORE_FAILED"), nil
+		}
+		if opCtx.Err() != nil {
+			return graphFailureResult(preset.ID, hosts, string(autotunevnext.StatusCancelled), "Автоподбор графа сервиса отменён.", "CANCELLED"), nil
+		}
 		if expErr != nil {
-			if opCtx.Err() != nil {
-				return graphFailureResult(preset.ID, hosts, string(autotunevnext.StatusCancelled), "Автоподбор графа сервиса отменён.", "CANCELLED"), nil
-			}
-			if errors.Is(expErr, autotunevnext.ErrManagedStateRestoreFailed) {
-				return graphFailureResult(preset.ID, hosts, string(autotunevnext.StatusStateRestoreFailed), "Критическая ошибка восстановления исходного состояния.", "STATE_RESTORE_FAILED"), nil
-			}
 			candidateErrors = append(candidateErrors, expErr.Error())
 			continue
 		}
 
-		lastStatus = string(expResult.Status)
 		verifiedNow := make([]string, 0, len(expResult.Nodes))
 		for _, nodeRes := range expResult.Nodes {
-			if nodeRes.Validation.Status == autotunevnext.ServiceScopeVerifiedFixed || nodeRes.Validation.Status == autotunevnext.ServiceScopeNoActionNeeded || (nodeRes.Validation.Reachable+nodeRes.Validation.Fixed == nodeRes.Validation.EdgeCount && nodeRes.Validation.EdgeCount > 0) {
+			if nodeRes.Validation.Status == autotunevnext.ServiceScopeVerifiedFixed || nodeRes.Validation.Status == autotunevnext.ServiceScopeNoActionNeeded {
 				if h := hostByNodeID[nodeRes.NodeID]; h != "" {
 					verifiedNow = append(verifiedNow, h)
 				}
 			}
 		}
-		if len(verifiedNow) > len(bestVerifiedHosts) {
+		if bestVerifiedHosts == nil || len(verifiedNow) > len(bestVerifiedHosts) {
 			bestVerifiedHosts = verifiedNow
+			lastStatus = string(expResult.Status)
 		}
 		if expResult.Status == autotunevnext.ServiceGraphVerifiedFixed && expResult.StateRestored {
 			chosen := cand
@@ -590,6 +598,15 @@ func (s *productVNextService) RunServiceGraph(
 			Applied:       false,
 			Summary:       fmt.Sprintf("Проверено %d из %d узлов; полная верификация графа не достигнута.", len(bestVerifiedHosts), len(hosts)),
 			Errors:        dedupeNonEmptyStrings(candidateErrors),
+		}, nil
+	}
+
+	if applyStrategyID == "" {
+		return VNextServiceGraphResult{
+			Status:   string(autotunevnext.ServiceGraphVerifiedFixed),
+			PresetID: preset.ID, Hosts: hosts, VerifiedHosts: bestVerifiedHosts,
+			StrategyID: winner.strategyID, Errors: []string{},
+			Summary: fmt.Sprintf("Стратегия %s улучшила доступность проверенных узлов. Исходное состояние восстановлено.", winner.strategyID),
 		}, nil
 	}
 
@@ -645,7 +662,12 @@ func (s *productVNextService) RunServiceGraph(
 
 	// Clear any dormant single-host managed state before persisting graph state
 	// so persisted ownership is never ambiguous across restarts.
-	_ = clearVNextManagedState()
+	if opCtx.Err() != nil {
+		return graphFailureResult(preset.ID, hosts, string(autotunevnext.StatusCancelled), "Применение отменено.", "CANCELLED"), nil
+	}
+	if err := clearVNextManagedState(); err != nil {
+		return graphFailureResult(preset.ID, hosts, "NOT_APPLIED", "Не удалось обновить сохранённое состояние.", "PERSISTENCE_UPDATE_FAILED"), nil
+	}
 
 	managed := newGraphManagedService(graphRuntime.executor)
 	if applyErr := managed.ApplyGraph(opCtx, prepared, currentCand.intent); applyErr != nil {
@@ -681,6 +703,7 @@ func (s *productVNextService) RunServiceGraph(
 		Hosts:         append([]string{}, hosts...),
 		VerifiedHosts: append([]string{}, hosts...),
 		Applied:       true,
+		StrategyID:    winner.strategyID,
 		Summary:       fmt.Sprintf("Мульти-хост стратегия (%s) проверена и активирована для %s (%d хоста).", winner.strategyID, preset.Label, len(hosts)),
 		Errors:        []string{},
 	}, nil
@@ -826,7 +849,7 @@ func (s *productVNextService) RevalidateSavedGraph(ctx context.Context) AutoTune
 			Backend:           saved.Backend,
 		})
 	}
-	res, runErr := s.RunServiceGraph(ctx, saved.ServiceID, nil)
+	res, runErr := s.RunServiceGraph(ctx, saved.ServiceID, saved.Nodes[0].StrategyID, nil)
 	if runErr == nil && res.Applied {
 		return s.Status()
 	}

@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -50,7 +51,34 @@ func TestComputeDirSize(t *testing.T) {
 	}
 }
 
+func mockDiscordProcesses(t *testing.T, procs []string, err error) {
+	t.Helper()
+	prev := discordProcesses
+	discordProcesses = func() ([]string, error) { return procs, err }
+	t.Cleanup(func() { discordProcesses = prev })
+}
+
+func TestClearDiscordCacheRequiresStoppedClient(t *testing.T) {
+	temp := t.TempDir()
+	t.Setenv("APPDATA", temp)
+	t.Setenv("HOME", temp)
+	for _, tc := range []struct {
+		procs  []string
+		err    error
+		status string
+	}{
+		{[]string{"Discord"}, nil, "RUNNING"},
+		{nil, errors.New("denied"), "FAILED"},
+	} {
+		mockDiscordProcesses(t, tc.procs, tc.err)
+		if got := ClearDiscordCacheWithOptions(false); got.Status != tc.status || len(got.PathsScanned) > 0 {
+			t.Fatalf("unsafe cleanup: %+v", got)
+		}
+	}
+}
+
 func TestClearDiscordCacheMockDirectories(t *testing.T) {
+	mockDiscordProcesses(t, nil, nil)
 	tempHome := t.TempDir()
 	t.Setenv("APPDATA", tempHome)
 	t.Setenv("HOME", tempHome)
@@ -115,6 +143,7 @@ func TestClearDiscordCacheMockDirectories(t *testing.T) {
 }
 
 func TestClearDiscordCacheNoCacheFound(t *testing.T) {
+	mockDiscordProcesses(t, nil, nil)
 	tempHome := t.TempDir()
 	t.Setenv("APPDATA", tempHome)
 	t.Setenv("HOME", tempHome)

@@ -81,8 +81,8 @@ func commandLine(args []string) string {
 	return command.String()
 }
 
-func registerHeadlessProvider(manager *providers.ProviderManager, assets *engine.AssetPaths, listsDir string, debugMode bool) {
-	provider := providers.NewZapret2WindowsProvider(assets.BinDir, assets.LuaDir, listsDir, assets.EngineSHA256, debugMode, true)
+func registerHeadlessProvider(manager *providers.ProviderManager, assets *engine.AssetPaths, _ string, debugMode bool) {
+	provider := providers.NewZapret2WindowsProvider(assets.BinDir, assets.LuaDir, assets.EngineSHA256, debugMode)
 
 	engine.RegisterWindowsProfileCatalog(provider, assets.LuaDir)
 

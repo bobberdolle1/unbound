@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 	"unbound/engine/providers"
@@ -32,7 +34,7 @@ func TestAutoTune(t *testing.T) {
 		t.Fatalf("Failed to extract assets: %v", err)
 	}
 
-	provider := providers.NewZapret2WindowsProvider(assets.BinDir, assets.LuaDir, assets.ListDir, assets.EngineSHA256, true, false)
+	provider := providers.NewZapret2WindowsProvider(assets.BinDir, assets.LuaDir, assets.EngineSHA256, true)
 
 	profiles := GetProfiles(assets.LuaDir)
 
@@ -45,6 +47,10 @@ func TestAutoTune(t *testing.T) {
 		t.Fatalf("Auto-tune failed: %v", err)
 	}
 
+	if result.NoActionNeeded {
+		t.Log(result.Explanation)
+		return
+	}
 	fmt.Println("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
 	fmt.Printf("🎯 WINNER: %s\n", result.ProfileName)
 	fmt.Printf("⏱️  Latency: %v\n", result.Latency)
@@ -117,12 +123,40 @@ func TestFilterTargets(t *testing.T) {
 	}
 }
 
+func TestPrepareAutoTuneProfilesBenchmarksDistinctArgumentsAndKeepsAliases(t *testing.T) {
+	defer SetConfigDirForTest(t.TempDir())()
+	p := providers.NewZapret2WindowsProvider("", "", "", false)
+	profiles := PrepareAutoTuneProfiles(p, t.TempDir())
+	if len(profiles) >= len(p.GetProfiles())-1 {
+		t.Fatal("no duplicate catalog entries eliminated")
+	}
+	for i, profile := range profiles {
+		for _, other := range profiles[:i] {
+			if slices.Equal(profile.Args, other.Args) {
+				t.Fatalf("duplicate benchmark: %q and %q", profile.Name, other.Name)
+			}
+		}
+	}
+	if !slices.Contains(p.GetProfiles(), "Recommended (hostfakesplit)") {
+		t.Fatal("default profile not registered")
+	}
+	for _, name := range p.GetProfiles() {
+		if strings.HasPrefix(name, "Advanced 1 ") {
+			return
+		}
+	}
+	t.Fatal("old profile name no longer usable")
+}
+
 func TestAutoTuneV3SkipsProfilesRequiringMissingTCPTimestamps(t *testing.T) {
 	provider := &fakeAutoTuneProvider{}
 	targets := []Target{
 		{Name: "test", URL: "https://test.local", Priority: 30},
 	}
 	probe := func(_ context.Context, targetURL string) (ProbeResult, error) {
+		if provider.CurrentProfile() == "" {
+			return ProbeResult{}, fmt.Errorf("unavailable")
+		}
 		return ProbeResult{URL: targetURL, Success: true, CertValid: true, Latency: 20 * time.Millisecond}, nil
 	}
 	timestampsDisabled := false

@@ -89,7 +89,7 @@ func (tc *trayController) sync(current trayStateSnapshot) {
 		tc.mStatus.SetTitle(statusTitle)
 	}
 
-	// 3. Ping item update
+	// 3. Service checks
 	if prev.pingText != current.pingText {
 		tc.mPing.SetTitle(current.pingText)
 	}
@@ -100,7 +100,7 @@ func (tc *trayController) sync(current trayStateSnapshot) {
 func (a *App) getTraySnapshot() trayStateSnapshot {
 	status := a.manager.GetStatus()
 	profile := a.manager.CurrentProfileName("")
-	pingText := a.getCachedPingText()
+	pingText := a.cachedServiceText()
 	autoTuning := a.isAutoTuneInFlight()
 	managed := a.GetAutoTuneVNextManagedStatus()
 
@@ -139,7 +139,7 @@ func (a *App) onTrayReady() {
 
 	tc := &trayController{
 		mStatus:     systray.AddMenuItem("Статус: Отключено", "Текущий статус двигателя"),
-		mPing:       systray.AddMenuItem("Пинг: —", "Задержка до целевых сервисов"),
+		mPing:       systray.AddMenuItem("TLS: нет данных", "Успешные TLS-проверки на текущем маршруте"),
 		mShow:       systray.AddMenuItem("Развернуть Unbound", "Показать окно приложения"),
 		mConnect:    systray.AddMenuItem("Подключить", "Запустить обход DPI"),
 		mDisconnect: systray.AddMenuItem("Отключить", "Остановить обход DPI"),

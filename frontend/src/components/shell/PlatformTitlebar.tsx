@@ -11,7 +11,7 @@ interface PlatformTitlebarProps {
 export const PlatformTitlebar: React.FC<PlatformTitlebarProps> = ({
   platform,
   appVersion,
-  privilegeError = '',
+  privilegeError,
 }) => {
   const isMac = platform === 'darwin';
   const isWin = platform === 'windows' || platform === 'win32';
@@ -65,7 +65,7 @@ export const PlatformTitlebar: React.FC<PlatformTitlebarProps> = ({
             >
               <span>NO ROOT ⚠</span>
             </div>
-          ) : (
+          ) : privilegeError === '' && (
             <div className="flex items-center gap-1 text-[10px] font-mono text-[var(--ui-text-dim)]" style={{ '--wails-draggable': 'drag' } as React.CSSProperties}>
               <span>ROOT</span>
               <UICheck className="w-3 h-3 text-emerald-500" />
@@ -86,7 +86,7 @@ export const PlatformTitlebar: React.FC<PlatformTitlebarProps> = ({
               >
                 <span>NO ADMIN ⚠</span>
               </div>
-            ) : (
+            ) : privilegeError === '' && (
               <div className="flex items-center gap-1 text-[10px] font-mono text-[var(--ui-text-dim)] ml-2" style={{ '--wails-draggable': 'drag' } as React.CSSProperties}>
                 <span>ADMIN</span>
                 <UICheck className="w-3 h-3 text-emerald-500" />

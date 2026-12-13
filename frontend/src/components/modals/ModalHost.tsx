@@ -1,5 +1,4 @@
 import React from 'react';
-import { ConflictModal } from './ConflictModal';
 import { PrivilegesModal } from './PrivilegesModal';
 import { DiagnosticsModal } from './DiagnosticsModal';
 import { DiscordConfirmModal } from './DiscordConfirmModal';
@@ -9,11 +8,6 @@ import { AutoTuneVNextModal } from './AutoTuneVNextModal';
 import { engine } from '../../../wailsjs/go/models';
 
 interface ModalHostProps {
-  // Conflict Overlay
-  conflictWarning: string[];
-  onIgnoreConflicts: () => void;
-  onKillConflicts: () => void;
-
   // Privilege Overlay
   privilegeError: string;
   platform: string;
@@ -41,37 +35,18 @@ interface ModalHostProps {
   // AutoTune vNext Modal
   isAutoTuneVNextOpen?: boolean;
   onCloseAutoTuneVNext?: () => void;
+  onLegacyAutoTune?: () => void;
   onAutoTuneVNextRunningChange?: (running: boolean) => void;
 
   // LUA Editor Modal
   isLuaOpen: boolean;
   onCloseLuaModal: () => void;
-  luaTab: 'builder' | 'code';
-  setLuaTab: (tab: 'builder' | 'code') => void;
-  luaIsAuto: boolean;
-  setLuaIsAuto: (auto: boolean) => void;
-  luaFakeBlob: string;
-  setLuaFakeBlob: (blob: string) => void;
-  luaPos: string;
-  setLuaPos: (pos: string) => void;
-  luaFool: string;
-  setLuaFool: (fool: string) => void;
-  luaTtl: number;
-  setLuaTtl: (ttl: number) => void;
-  luaCode: string;
-  setLuaCode: (code: string) => void;
-  onSaveLua: () => void;
+  onLuaSaved: () => void;
 }
 
 export const ModalHost: React.FC<ModalHostProps> = (props) => {
   return (
     <>
-      <ConflictModal
-        conflicts={props.conflictWarning}
-        onIgnore={props.onIgnoreConflicts}
-        onKillConflicts={props.onKillConflicts}
-      />
-
       <PrivilegesModal
         privilegeError={props.privilegeError}
         platform={props.platform}
@@ -87,25 +62,7 @@ export const ModalHost: React.FC<ModalHostProps> = (props) => {
         onClose={props.onCloseDiagnosticsModal}
       />
 
-      <LuaEditorModal
-        isOpen={props.isLuaOpen}
-        onClose={props.onCloseLuaModal}
-        luaTab={props.luaTab}
-        setLuaTab={props.setLuaTab}
-        luaIsAuto={props.luaIsAuto}
-        setLuaIsAuto={props.setLuaIsAuto}
-        luaFakeBlob={props.luaFakeBlob}
-        setLuaFakeBlob={props.setLuaFakeBlob}
-        luaPos={props.luaPos}
-        setLuaPos={props.setLuaPos}
-        luaFool={props.luaFool}
-        setLuaFool={props.setLuaFool}
-        luaTtl={props.luaTtl}
-        setLuaTtl={props.setLuaTtl}
-        luaCode={props.luaCode}
-        setLuaCode={props.setLuaCode}
-        onSave={props.onSaveLua}
-      />
+      {props.isLuaOpen && <LuaEditorModal onClose={props.onCloseLuaModal} onSaved={props.onLuaSaved} />}
 
       <DiscordConfirmModal
         isOpen={Boolean(props.isDiscordCleanModalOpen)}
@@ -123,6 +80,7 @@ export const ModalHost: React.FC<ModalHostProps> = (props) => {
       <AutoTuneVNextModal
         isOpen={Boolean(props.isAutoTuneVNextOpen)}
         onClose={props.onCloseAutoTuneVNext || (() => {})}
+        onLegacyAutoTune={props.onLegacyAutoTune}
         onRunningChange={props.onAutoTuneVNextRunningChange || (() => {})}
         platform={props.platform}
       />

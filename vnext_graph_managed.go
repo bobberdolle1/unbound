@@ -194,6 +194,9 @@ func (s *graphManagedService) ApplyGraph(ctx context.Context, activation autotun
 	// Detach the bounded activation context so the committed runtime outlives
 	// this call. Without it a caller-side defer cancel() would kill the process
 	// the instant Apply returned.
+	if err := ctx.Err(); err != nil {
+		return s.failApply(ctx, err)
+	}
 	if err := s.executor.CommitGraph(activation); err != nil {
 		return s.failApply(ctx, err)
 	}

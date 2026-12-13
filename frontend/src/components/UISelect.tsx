@@ -19,7 +19,8 @@ export const UISelect = ({ value, options, onChange, disabled, up }: { value: st
     <div className="relative w-full app-no-drag" ref={dropdownRef}>
       <div 
         role="combobox"
-        aria-expanded={isOpen}
+        aria-expanded={!disabled && isOpen}
+        aria-disabled={disabled}
         tabIndex={disabled ? -1 : 0}
         className={cn(
           "w-full px-3.5 py-2.5 text-sm font-medium flex items-center justify-between transition-all duration-200 rounded-xl border",
@@ -55,7 +56,7 @@ export const UISelect = ({ value, options, onChange, disabled, up }: { value: st
         </svg>
       </div>
       
-      {isOpen && (
+      {!disabled && isOpen && (
         <ul className={cn(
           "absolute left-0 w-full z-[100] max-h-56 overflow-y-auto py-1.5 rounded-xl border shadow-xl backdrop-blur-md transition-all duration-150",
           up ? "bottom-[calc(100%+6px)] animate-in slide-in-from-bottom-2 fade-in" : "top-[calc(100%+6px)] animate-in slide-in-from-top-2 fade-in"

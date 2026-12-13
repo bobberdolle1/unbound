@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -14,6 +13,7 @@ import (
 
 	"unbound/engine"
 	"unbound/engine/autotunevnext"
+	"unbound/engine/customlua"
 	"unbound/engine/providers"
 
 	wailsruntime "github.com/wailsapp/wails/v2/pkg/runtime"
@@ -38,6 +38,7 @@ type App struct {
 	managedHealthWG     sync.WaitGroup
 	autoReconnectID     uint64
 	profileChangeMu     sync.Mutex
+	settingsMu          sync.Mutex
 	profileChange       bool
 	mu                  sync.Mutex
 	closing             bool
@@ -48,9 +49,7 @@ type App struct {
 	trayCancel        context.CancelFunc
 	trayStarted       bool
 	trayUpdateTrigger chan struct{}
-	lastPingLatency   int64
-	lastPingStatus    string
-	lastPingMu        sync.RWMutex
+	health            serviceMonitor
 
 	// Doctor lifecycle & cancellation
 	doctorMu     sync.Mutex
@@ -112,7 +111,8 @@ var (
 	appScheduleShutdownFailsafe = time.AfterFunc
 	appForceProcessExit         = os.Exit
 	appSetSecureDNS             = setSecureDNSImpl
-	appResolveConflicts         = resolveConflictsImpl
+	appApplyAutoStart           = engine.ApplyAutoStartSetting
+	appEnableTimestamps         = engine.EnableTCPTimestamps
 )
 
 func NewApp() *App {
@@ -172,25 +172,29 @@ func (a *App) startup(ctx context.Context) {
 	a.assets = assets
 	a.mu.Unlock()
 
-	// Apply system settings
-	settings, _ := engine.GetSettings()
-	if settings != nil {
-		if settings.EnableTCPTimestamps {
-			logger.Info("App", "Enabling TCP timestamps")
-			a.EnableTCPTimestamps()
-		}
-		if settings.DiscordCacheAutoClean {
-			running, _ := engine.IsDiscordRunning()
-			if !running {
-				logger.Info("App", "Background Discord cache auto-clean (Discord not running)")
-				_ = engine.ClearDiscordCache()
-			} else {
-				logger.Info("App", "Skipping background Discord cache auto-clean: Discord process is active")
+	// DNS is a persistent, explicit system change. Do not silently override
+	// a later user/VPN change, including after an interrupted restoration.
+	settings, settingsErr := engine.GetSettings()
+	if settingsErr != nil {
+		settings = nil
+		logger.Warnf("App", "Не удалось прочитать настройки: %v", settingsErr)
+	} else {
+		if settings.EnableTCPTimestamps && runtime.GOOS != "darwin" {
+			if err := appEnableTimestamps(); err != nil {
+				logger.Warnf("App", "TCP timestamps: %v", err)
+				notifMgr.Warning("TCP timestamps", "Не удалось применить системную настройку")
 			}
 		}
-		if settings.SecureDNS {
-			logger.Info("App", "Enabling secure DNS")
-			a.SetSecureDNS(true)
+		if settings.DiscordCacheAutoClean {
+			if result := engine.ClearDiscordCacheWithOptions(false); result.Status == "FAILED" || result.Status == "PARTIAL" {
+				logger.Warnf("App", "Очистка кэша Discord: %s", result.Message)
+			}
+		}
+		if path, err := dnsPath(); err == nil {
+			j, loadErr := loadDNS(path)
+			if loadErr != nil || (j != nil) != settings.SecureDNS || (j != nil && !j.Complete) {
+				notifMgr.Warning("Системный DNS", "Проверьте восстановление DNS в настройках. Автоматические изменения не выполнялись.")
+			}
 		}
 	}
 
@@ -333,9 +337,7 @@ func (a *App) startLegacyProfileStartup(parent context.Context, settings *engine
 		if ctx.Err() == nil {
 			if err := a.manager.Start(ctx, engines[0], profile); err == nil {
 				_ = engine.SaveLastProfile(profile)
-				if settings.AutoReconnect {
-					a.AutoReconnectMonitor()
-				}
+				a.resumeAutoReconnect()
 			}
 		}
 	}()
@@ -419,8 +421,11 @@ func (a *App) shutdown(ctx context.Context) {
 	startupCancel := a.startupCancel
 	managedHealthCancel := a.managedHealthCancel
 	trayCancel := a.trayCancel
-	doctorCancel := a.doctorCancel
 	a.mu.Unlock()
+	a.doctorMu.Lock()
+	doctorCancel := a.doctorCancel
+	a.doctorMu.Unlock()
+	a.health.reset()
 	if trayCancel != nil {
 		trayCancel()
 	}
@@ -505,24 +510,6 @@ func (a *App) TriggerTrayUpdate() {
 	}
 }
 
-func (a *App) updateCachedPing(lat int64, status string) {
-	a.lastPingMu.Lock()
-	a.lastPingLatency = lat
-	a.lastPingStatus = status
-	a.lastPingMu.Unlock()
-	a.TriggerTrayUpdate()
-}
-
-func (a *App) getCachedPingText() string {
-	a.lastPingMu.RLock()
-	defer a.lastPingMu.RUnlock()
-	if a.lastPingStatus == "ok" && a.lastPingLatency > 0 {
-		return fmt.Sprintf("Пинг: %dмс", a.lastPingLatency)
-	} else if a.lastPingStatus == "blocked" {
-		return "Пинг: Заблокировано"
-	}
-	return "Пинг: —"
-}
 func (a *App) GetEngineNames() []string {
 	return a.manager.GetEngineNames()
 }
@@ -582,7 +569,7 @@ func (a *App) beginManualProfileChange() bool {
 	a.startupWG.Wait()
 	a.managedHealthWG.Wait()
 	a.autoTuneWG.Wait()
-	a.autoReconnectWG.Wait()
+	// Recovery holds this same lock. Only shutdown waits for monitor goroutines.
 	a.profileChangeMu.Lock()
 	a.mu.Lock()
 	if a.closing {
@@ -592,6 +579,7 @@ func (a *App) beginManualProfileChange() bool {
 	}
 	a.profileChange = true
 	a.mu.Unlock()
+	a.health.reset()
 	return true
 }
 
@@ -599,6 +587,7 @@ func (a *App) endManualProfileChange() {
 	a.mu.Lock()
 	a.profileChange = false
 	a.mu.Unlock()
+	a.resumeAutoReconnect()
 	a.profileChangeMu.Unlock()
 }
 
@@ -675,14 +664,17 @@ func (a *App) StartEngine(engineName string, profileName string) (err error) {
 
 	logger.Info("App", "Administrator privileges confirmed")
 
+	if profileName == customlua.Profile {
+		if _, err := customlua.LoadValidated(); err != nil {
+			appRuntimeEventsEmit(a.ctx, "engine_error", err.Error())
+			return err
+		}
+	}
+
 	if err := a.disableManagedVNextIntent(a.ctx); err != nil {
 		logger.Errorf("App", "Managed vNext takeover failed: %v", err)
 		return fmt.Errorf("managed vNext takeover failed: %w", err)
 	}
-
-	logger.Info("App", "Stopping current engine if running...")
-	a.manager.Stop()
-	time.Sleep(500 * time.Millisecond)
 
 	logger.Infof("App", "Starting engine: %s with profile: %s", engineName, profileName)
 	logger.Infof("App", "Available engines: %v", a.manager.GetEngineNames())
@@ -694,11 +686,6 @@ func (a *App) StartEngine(engineName string, profileName string) (err error) {
 	logger.Infof("App", "Manager.Start returned: err=%v", err)
 	appRuntimeLogInfof(a.ctx, "Manager.Start returned: err=%v", err)
 
-	// nil means started cleanly; also treat "already running same profile" as
-	// a silent success — the engine IS up, just a second concurrent Start lost
-	// the race and returned nil after the idempotent guard above.
-	engineIsRunning := err == nil || a.manager.GetStatus() == providers.StatusRunning
-
 	if err == nil {
 		logger.Infof("App", "Engine started successfully: %s", profileName)
 		if saveErr := engine.SaveLastProfile(profileName); saveErr != nil {
@@ -708,13 +695,6 @@ func (a *App) StartEngine(engineName string, profileName string) (err error) {
 		notifMgr.Success("Успешный запуск", fmt.Sprintf("Профиль: %s", profileName))
 		appRuntimeEventsEmit(a.ctx, "status_changed", "Running")
 		appRuntimeLogInfof(a.ctx, "Started: %s", profileName)
-	} else if engineIsRunning {
-		// A concurrent Start already finished successfully for this profile.
-		// The engine is running — don't show an error toast; just sync UI.
-		logger.Infof("App", "Engine already running (%s), concurrent Start was a no-op: %v", profileName, err)
-		appRuntimeEventsEmit(a.ctx, "profile_changed", profileName)
-		appRuntimeEventsEmit(a.ctx, "status_changed", "Running")
-		err = nil
 	} else {
 		logger.Errorf("App", "Failed to start engine: %v", err)
 		notifMgr.Error("Ошибка запуска", fmt.Sprintf("Не удалось произвести запуск: %v", err))
@@ -723,34 +703,22 @@ func (a *App) StartEngine(engineName string, profileName string) (err error) {
 	}
 	a.endManualProfileChange()
 	manualChangeStarted = false
-	if err == nil {
-		if settings, settingsErr := engine.GetSettings(); settingsErr == nil && settings.AutoReconnect {
-			a.AutoReconnectMonitor()
-		}
-	}
 	return err
 }
-func (a *App) AddDefenderExclusion() error {
-	return engine.AddDefenderExclusion()
-}
-func (a *App) StopEngine() (err error) {
+func (a *App) StopEngine() error {
 	if !a.beginManualProfileChange() {
 		return fmt.Errorf("application is shutting down")
 	}
-	changeEnded := false
-	defer func() {
-		if !changeEnded {
-			a.endManualProfileChange()
-		}
-	}()
+	defer a.endManualProfileChange()
 	if err := a.disableManagedVNextIntent(a.ctx); err != nil {
 		return err
 	}
-	err = a.manager.Stop()
-	a.endManualProfileChange()
-	changeEnded = true
-	wailsruntime.EventsEmit(a.ctx, "status_changed", "Stopped")
-	return err
+	if err := a.manager.Stop(); err != nil {
+		appRuntimeEventsEmit(a.ctx, "engine_error", err.Error())
+		return err
+	}
+	appRuntimeEventsEmit(a.ctx, "status_changed", string(providers.StatusStopped))
+	return nil
 }
 
 func (a *App) GetStatus() string {
@@ -819,6 +787,7 @@ func (a *App) StartDoctor(mode string) (*engine.DoctorRunStart, error) {
 	}
 	a.doctorMu.Unlock()
 
+	a.health.reset()
 	// Emit initial start event
 	wailsruntime.EventsEmit(a.ctx, "doctor_start", startPayload)
 
@@ -913,6 +882,7 @@ func (a *App) GetDoctorRunState(runID string) *engine.DoctorRunState {
 
 // RunDoctor provides a blocking synchronous check (for CLI / headless callers).
 func (a *App) RunDoctor(mode string) (*engine.DoctorResult, error) {
+	a.health.reset()
 	logger := engine.GetLogger()
 	logger.Infof("App", "RunDoctor (sync) requested (mode=%s)", mode)
 	activeProfile := a.manager.CurrentProfileName("")
@@ -939,16 +909,15 @@ func (a *App) CancelDoctor(runID string) {
 	}
 }
 
-func (a *App) CheckDiscordRunning() (bool, []string) {
-	return engine.IsDiscordRunning()
-}
-
 func (a *App) ClearDiscordCache(closeIfRunning bool) (*engine.DiscordCacheCleanupResult, error) {
 	logger := engine.GetLogger()
 	notifMgr := engine.GetNotificationManager()
 
 	logger.Infof("App", "Clearing Discord cache (closeIfRunning=%v)", closeIfRunning)
 	res := engine.ClearDiscordCacheWithOptions(closeIfRunning)
+	if res.Status == "RUNNING" {
+		return res, nil
+	}
 
 	switch res.Status {
 	case "SUCCESS":
@@ -969,6 +938,7 @@ func (a *App) ClearDiscordCache(closeIfRunning bool) (*engine.DiscordCacheCleanu
 
 // Strategy Lab & Intelligence APIs
 func (a *App) RunStrategyLab(targetHost, servicePreset, protocol string, customArgs []string) (*engine.StrategyLabReport, error) {
+	a.health.reset()
 	cfg := engine.StrategyLabTargetConfig{
 		TargetHost:          targetHost,
 		ServicePreset:       servicePreset,
@@ -983,33 +953,11 @@ func (a *App) RunStrategyLab(targetHost, servicePreset, protocol string, customA
 }
 
 func (a *App) SaveDiscoveredProfile(name string, candidate engine.StrategyCandidate, targetHost string) error {
-	err := engine.SaveDiscoveredProfile(name, candidate, targetHost)
+	profile, err := engine.SaveDiscoveredProfile(name, candidate, targetHost)
 	if err != nil {
 		return err
 	}
-	cleanName := strings.TrimSpace(name)
-	if cleanName == "" {
-		cleanName = fmt.Sprintf("Discovered - %s", candidate.Name)
-	}
-
-	listsDir, _ := engine.GetListsDir()
-	effectiveProto := candidate.TestedProtocol
-	if effectiveProto == "" {
-		effectiveProto = candidate.Protocol
-	}
-	if effectiveProto == "" {
-		effectiveProto = "TLS1.3"
-	}
-
-	tempProf := engine.DiscoveredProfile{
-		Name:          cleanName,
-		Target:        targetHost,
-		Protocol:      effectiveProto,
-		CandidateArgs: candidate.Zapret2Args,
-	}
-	effectiveArgs := engine.BuildDiscoveredProfileRuntimeArgs(tempProf, listsDir)
-
-	a.manager.RegisterProfile("", cleanName, effectiveArgs)
+	a.manager.RegisterProfile("", profile.Name, profile.Args)
 	wailsruntime.EventsEmit(a.ctx, "engines_changed", a.manager.GetEngineNames())
 	return nil
 }
@@ -1027,6 +975,8 @@ func (a *App) executeWithAutoHostlistPause(fn func() error) error {
 	if a.manager == nil {
 		return fn()
 	}
+	a.profileChangeMu.Lock()
+	defer a.profileChangeMu.Unlock()
 
 	activeProfile := a.manager.ActiveProfileName()
 	activeEngine := a.manager.ActiveEngineName()
@@ -1124,11 +1074,6 @@ func (a *App) GetSystemComponentState() *engine.SystemComponentState {
 	return engine.GetSystemComponentState()
 }
 
-func (a *App) RollbackEngineUpdate() error {
-	ctrl := &appProviderController{app: a}
-	return engine.RollbackEngine(ctrl)
-}
-
 func (a *App) GetAutoStartTaskInfo() (*engine.TaskRegistrationInfo, error) {
 	return engine.QueryAutoStartTaskRegistration()
 }
@@ -1152,150 +1097,168 @@ func (c *appProviderController) Stop() error {
 	return c.app.StopEngine()
 }
 
-func (a *App) EnableTCPTimestamps() error {
-	return engine.EnableTCPTimestamps()
-}
-
-// KillWinws2 force-stops Unbound's *own* bypass engine. It backs the
-// "Завершить winws2.exe" button, the recovery action for an engine that has
-// wedged and no longer responds to a normal stop.
-//
-// It used to just call KillConflicts(), whose process list deliberately
-// excludes winws2.exe ("не наш winws2.exe") — so the one button meant to kill
-// our engine was the one button guaranteed not to, while the UI still reported
-// "Все процессы winws2 завершены".
-//
-// The name is kept because it is a Wails binding the frontend imports; the
-// behaviour is now what the label promises on every platform.
-func (a *App) KillWinws2() error {
-	logger := engine.GetLogger()
-	notifMgr := engine.GetNotificationManager()
-
-	// Ask the managed process to exit first so it can clean up its firewall
-	// rules; force-killing skips that and strands them.
-	if err := a.manager.Stop(); err != nil {
-		logger.Warnf("App", "Graceful engine stop failed, forcing: %v", err)
-	}
-
-	if err := killOwnEngineImpl(); err != nil {
-		logger.Errorf("App", "Failed to force-stop the engine: %v", err)
-		notifMgr.Error("Ошибка", fmt.Sprintf("Не удалось завершить движок: %v", err))
-		return err
-	}
-
-	logger.Info("App", "Own bypass engine stopped")
-	wailsruntime.EventsEmit(a.ctx, "status_changed", string(providers.StatusStopped))
-	return nil
-}
-
 func (a *App) GetSettings() (*engine.Settings, error) {
+	a.settingsMu.Lock()
+	defer a.settingsMu.Unlock()
 	return engine.GetSettings()
 }
 
-func (a *App) SaveSettings(settings *engine.Settings) error {
-	if settings == nil {
+func (a *App) SaveSettings(next *engine.Settings) error {
+	if next == nil {
 		return errors.New("settings cannot be nil")
 	}
-	prev, prevErr := engine.GetSettings()
-	if settings.EnableTCPTimestamps && (prevErr != nil || prev == nil || !prev.EnableTCPTimestamps) {
-		if err := engine.EnableTCPTimestamps(); err != nil {
-			appRuntimeLogErrorf(a.ctx, "Failed to enable TCP Timestamps: %v", err)
-		}
-	}
-	shouldApplySecureDNS := false
-	if prevErr == nil && prev != nil {
-		shouldApplySecureDNS = prev.SecureDNS != settings.SecureDNS
-	} else if settings.SecureDNS {
-		shouldApplySecureDNS = true
-	}
-	if shouldApplySecureDNS {
-		if err := a.SetSecureDNS(settings.SecureDNS); err != nil {
-			appRuntimeLogErrorf(a.ctx, "Failed to set secure DNS: %v", err)
-		}
-	}
-	return persistSettingsWithPrev(prev, settings)
-}
-
-// persistSettings writes settings and refreshes the OS autostart registration
-// only when autostart-relevant fields actually changed. Rewriting the
-// Windows scheduled task on every save required elevation, churned the task
-// and broke settings saves from non-elevated contexts.
-func persistSettings(next *engine.Settings) error {
-	prev, _ := engine.GetSettings()
-	return persistSettingsWithPrev(prev, next)
-}
-
-func persistSettingsWithPrev(prev, next *engine.Settings) error {
-	if err := engine.SaveSettings(next); err != nil {
+	a.settingsMu.Lock()
+	defer a.settingsMu.Unlock()
+	prev, err := engine.GetSettings()
+	if err != nil {
 		return err
 	}
-	if prev != nil && prev.AutoStart == next.AutoStart && prev.StartMinimized == next.StartMinimized {
-		return nil
+	auto := prev.AutoStart != next.AutoStart || next.AutoStart && prev.StartMinimized != next.StartMinimized
+	dns := prev.SecureDNS != next.SecureDNS
+	tcp := next.EnableTCPTimestamps && !prev.EnableTCPTimestamps
+	if (auto && (dns || tcp)) || (tcp && dns) {
+		return errors.New("меняйте системные настройки по одной")
 	}
-	if err := engine.ApplyAutoStartSetting(next.AutoStart); err != nil {
+	if dns || tcp {
+		release, err := engine.GetCoordinator().Acquire(engine.OpNetworkSettings, "settings", false)
+		if err != nil {
+			return err
+		}
+		defer release()
+		defer a.health.reset()
+	}
+	// The OS autostart entry reads StartMinimized from the saved preferences.
+	// Roll back the preference on failure without overwriting newer favorites.
+	if err := engine.SavePreferences(*next); err != nil {
 		return err
 	}
-	logger := engine.GetLogger()
-	if next.AutoStart {
-		logger.Info("App", "OS autostart registration refreshed")
-	} else {
-		logger.Info("App", "OS autostart registration removed")
+	switch {
+	case auto:
+		err = appApplyAutoStart(next.AutoStart)
+	case dns:
+		err = appSetSecureDNS(next.SecureDNS)
+	case tcp:
+		if runtime.GOOS == "darwin" {
+			err = errors.New("TCP timestamps уже включены в macOS")
+		} else {
+			err = appEnableTimestamps()
+		}
+	}
+	if err != nil {
+		if rollback := engine.SavePreferences(*prev); rollback != nil {
+			return errors.Join(err, fmt.Errorf("не удалось восстановить файл настроек: %w", rollback))
+		}
+		return err
+	}
+	if prev.AutoReconnect != next.AutoReconnect {
+		if next.AutoReconnect {
+			a.resumeAutoReconnect()
+		} else {
+			a.stopAutoReconnect()
+		}
 	}
 	return nil
 }
 
 func (a *App) AutoTune() string {
-	logger := engine.GetLogger()
-	notifMgr := engine.GetNotificationManager()
-	if !a.beginManualProfileChange() {
-		return "Shutting down"
-	}
-	defer a.endManualProfileChange()
-
-	if err := a.disableManagedVNextIntent(a.ctx); err != nil {
-		logger.Warnf("App", "Legacy AutoTune blocked by managed vNext state: %v", err)
+	fail := func(err error) string {
+		engine.GetLogger().Errorf("AutoTune", "%v", err)
+		appRuntimeEventsEmit(a.ctx, "autotune_log", err.Error())
+		appRuntimeEventsEmit(a.ctx, "autotune_complete", map[string]any{"success": false, "error": err.Error()})
 		return "Failed"
 	}
-
-	a.mu.Lock()
-	if a.autoTuneCancel != nil {
-		a.mu.Unlock()
-		logger.Warn("App", "AutoTune already running")
-		return "Already running"
+	if status := a.GetAutoTuneVNextManagedStatus(); status.Active || status.State == "STATE_RESTORE_FAILED" {
+		return fail(errors.New("Сначала отключите управляемую стратегию или завершите восстановление"))
 	}
+	release, err := engine.GetCoordinator().Acquire(engine.OpAutoTune, "legacy", false)
+	if err != nil {
+		return fail(err)
+	}
+	defer release()
+	if !a.beginManualProfileChange() {
+		return fail(errors.New("Приложение завершает работу"))
+	}
+
 	tuneCtx, cancel := context.WithCancel(a.ctx)
+	a.mu.Lock()
 	a.autoTuneCancel = cancel
 	a.autoTuneWG.Add(1)
 	a.mu.Unlock()
-	defer a.autoTuneWG.Done()
-
-	logger.Info("App", "AutoTune process started")
-	notifMgr.Info("Автоподбор", "Начинаем оптимизацию профиля...")
-	wailsruntime.EventsEmit(a.ctx, "autotune_start", true)
-
-	resumeAutoReconnect := false
+	engine.GetCoordinator().SetCancelFunc(cancel)
 	defer func() {
+		cancel()
 		a.mu.Lock()
 		a.autoTuneCancel = nil
-		closing := a.closing
 		a.mu.Unlock()
-		if !resumeAutoReconnect || closing {
-			return
-		}
-		settings, err := engine.GetSettings()
-		if err == nil && settings.AutoReconnect {
-			a.AutoReconnectMonitor()
-		}
+		a.endManualProfileChange()
+		a.autoTuneWG.Done()
 	}()
 
-	statusInfo := a.manager.GetStatusInfo()
-	previousEngine, _ := statusInfo["engine"].(string)
-	previousProfile := a.manager.CurrentProfileName(previousEngine)
-	previousWasRunning := statusInfo["status"] == string(providers.StatusRunning) && previousEngine != "" && previousProfile != ""
-	managerStopped := false
-	winnerActivated := false
+	appRuntimeEventsEmit(a.ctx, "autotune_start", true)
+	assets, err := engine.ExtractAssets()
+	if err != nil {
+		return fail(fmt.Errorf("Не удалось извлечь файлы движка: %w", err))
+	}
+	provider := providers.NewAutoTuneProvider(assets.BinDir, assets.LuaDir, assets.ListDir, assets.EngineSHA256)
+	if provider == nil {
+		return fail(errors.New("Движок не найден"))
+	}
+	profiles := engine.PrepareAutoTuneProfiles(provider, assets.LuaDir)
+	progress := func(step, total int, profile string, okCount, totalTargets int, msg string) {
+		appRuntimeEventsEmit(a.ctx, "autotune_progress", map[string]any{
+			"step": step, "total": total, "percent": step * 100 / max(total, 1),
+			"profile": profile, "okCount": okCount, "totalTargets": totalTargets, "msg": msg,
+		})
+	}
+	result, err := a.runLegacyBenchmark(tuneCtx, provider, profiles, progress, engine.DefaultAutoTuneOptions())
+	if err != nil {
+		return fail(err)
+	}
+	if result.NoActionNeeded {
+		appRuntimeEventsEmit(a.ctx, "autotune_log", result.Explanation)
+		appRuntimeEventsEmit(a.ctx, "autotune_complete", map[string]any{"success": true, "message": result.Explanation})
+		return "NO_ACTION_NEEDED"
+	}
+	if err := engine.SaveLastProfile(result.ProfileName); err != nil {
+		engine.GetLogger().Warnf("AutoTune", "Could not persist winner: %v", err)
+	}
+	appRuntimeEventsEmit(a.ctx, "autotune_log", result.Explanation)
+	appRuntimeEventsEmit(a.ctx, "autotune_complete", map[string]any{"success": true, "profile": result.ProfileName})
+	return result.ProfileName
+}
+
+// The temporary provider must release its capture before we restart the user's
+// profile. Report completion only after that restoration has actually succeeded.
+func (a *App) runLegacyBenchmark(ctx context.Context, provider providers.BypassProvider, profiles []engine.Profile, progress engine.AutoTuneProgressFn, options engine.AutoTuneOptions) (result *engine.AutoTuneResult, err error) {
+	if status := a.GetAutoTuneVNextManagedStatus(); status.Active || status.State == "STATE_RESTORE_FAILED" {
+		return nil, errors.New("Управляемая стратегия занята")
+	}
+	previous := newProductRuntimeProvider(a.manager)
+	if err := previous.validateRestorableState(); err != nil {
+		return nil, err
+	}
+	wasRunning := previous.GetStatus() == providers.StatusRunning
+	profile := previous.CurrentProfile()
+	if wasRunning {
+		if progress != nil {
+			progress(0, len(profiles), profile, 0, len(options.Targets), "Проверяем доступность с текущим профилем...")
+		}
+		healthy, err := options.MeasureCurrent(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if healthy {
+			return &engine.AutoTuneResult{Completed: true, NoActionNeeded: true, Explanation: "Все TLS-проверки прошли с текущим профилем. Смена профиля не требуется."}, nil
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := previous.Stop(); err != nil {
+		return nil, fmt.Errorf("Не удалось остановить текущий профиль: %w", err)
+	}
 	defer func() {
-		if !managerStopped || winnerActivated || !previousWasRunning {
+		if !wasRunning || (err == nil && result.Success) {
 			return
 		}
 		a.mu.Lock()
@@ -1304,100 +1267,40 @@ func (a *App) AutoTune() string {
 		if closing {
 			return
 		}
-		if err := a.manager.Start(a.ctx, previousEngine, previousProfile); err != nil {
-			logger.Errorf("App", "Could not restore previous profile %s: %v", previousProfile, err)
-			wailsruntime.EventsEmit(a.ctx, "autotune_log", fmt.Sprintf("⚠ Не удалось восстановить прежний профиль %s: %v", previousProfile, err))
-		} else {
-			logger.Infof("App", "Restored previous profile after AutoTune failure: %s", previousProfile)
-			wailsruntime.EventsEmit(a.ctx, "autotune_log", fmt.Sprintf("↩ Восстановлен прежний профиль: %s", previousProfile))
+		if provider.GetStatus() != providers.StatusStopped {
+			err = errors.Join(err, errors.New("Восстановление прервано: временный движок не подтвердил остановку"))
+			return
+		}
+		if restoreErr := previous.Start(a.ctx, profile); restoreErr != nil {
+			err = errors.Join(err, fmt.Errorf("Не удалось восстановить профиль %s: %w", profile, restoreErr))
 		}
 	}()
 
-	// Helper to emit failure and stop scanning in one place
-	failAutoTune := func(errMsg string, logMsg string) string {
-		wailsruntime.EventsEmit(a.ctx, "autotune_log", logMsg)
-		wailsruntime.EventsEmit(a.ctx, "autotune_complete", map[string]interface{}{
-			"success": false,
-			"error":   errMsg,
-		})
-		return "Failed"
-	}
-
-	assets, err := engine.ExtractAssets()
+	result, err = engine.RunAutoTuneV3(ctx, provider, profiles, progress, options)
 	if err != nil {
-		logger.Errorf("App", "AutoTune could not extract assets: %v", err)
-		notifMgr.Error("Ошибка автоподбора", "Не удалось извлечь файлы движка")
-		return failAutoTune("Не удалось извлечь файлы движка", fmt.Sprintf("❌ Ошибка: %v", err))
+		return nil, fmt.Errorf("Автоподбор не завершён: %w", err)
 	}
-
-	provider := providers.NewAutoTuneProvider(assets.BinDir, assets.LuaDir, assets.ListDir, assets.EngineSHA256)
-	if provider == nil {
-		logger.Error("App", "AutoTune has no usable engine provider on this platform")
-
-		notifMgr.Error("Ошибка автоподбора", "Движок обхода не найден на этой системе")
-		return failAutoTune("Движок обхода не найден. Установите nfqws/tpws/winws2.", "❌ Движок обхода не найден на этой системе")
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
-
-	a.mu.Lock()
-	reconnectCancel := a.autoReconnectCancel
-	resumeAutoReconnect = reconnectCancel != nil
-	a.mu.Unlock()
-	if reconnectCancel != nil {
-		reconnectCancel()
-		a.autoReconnectWG.Wait()
+	if result.NoActionNeeded {
+		return result, nil
 	}
-
-	allProfiles := engine.PrepareAutoTuneProfiles(provider, assets.LuaDir)
-	logger.Infof("App", "Loaded %d native profiles for testing", len(allProfiles))
-	wailsruntime.EventsEmit(a.ctx, "autotune_log", fmt.Sprintf("Загружено %d профилей для тестирования", len(allProfiles)))
-
-	if err := a.manager.Stop(); err != nil {
-		logger.Errorf("App", "Could not stop active engine before AutoTune: %v", err)
-		return failAutoTune(fmt.Sprintf("Не удалось остановить текущий профиль: %v", err), fmt.Sprintf("❌ AutoTune не запущен: %v", err))
+	if err := a.disableManagedVNextIntent(ctx); err != nil {
+		return nil, err
 	}
-	managerStopped = true
-
-	progressCb := func(step, total int, profile string, okCount, totalTargets int, msg string) {
-		pct := int((float64(step) / float64(total)) * 100)
-		wailsruntime.EventsEmit(a.ctx, "autotune_progress", map[string]interface{}{
-			"step":         step,
-			"total":        total,
-			"percent":      pct,
-			"profile":      profile,
-			"okCount":      okCount,
-			"totalTargets": totalTargets,
-			"msg":          msg,
-		})
+	engines := a.manager.GetEngineNames()
+	if len(engines) == 0 {
+		return nil, errors.New("Движок не зарегистрирован")
 	}
-
-	result, err := engine.RunAutoTuneV2WithProgress(tuneCtx, provider, allProfiles, progressCb)
-	if err != nil {
-		logger.Errorf("App", "AutoTune failed: %v", err)
-		notifMgr.Error("Ошибка автоподбора", "Не удалось найти оптимальный профиль")
-		return failAutoTune(fmt.Sprintf("Автоподбор не удался: %v", err), fmt.Sprintf("❌ Ошибка: %v", err))
+	engineName := engines[0]
+	if wasRunning {
+		engineName = previous.engine
 	}
-
-	engineNames := a.manager.GetEngineNames()
-	if len(engineNames) == 0 {
-		return failAutoTune("Движок обхода не зарегистрирован", "❌ Невозможно запустить выбранный профиль")
+	if err := a.manager.Start(ctx, engineName, result.ProfileName); err != nil {
+		return nil, fmt.Errorf("Не удалось активировать профиль %s: %w", result.ProfileName, err)
 	}
-	if err := a.manager.Start(a.ctx, engineNames[0], result.ProfileName); err != nil {
-		logger.Errorf("App", "AutoTune winner could not be activated: %v", err)
-		return failAutoTune(fmt.Sprintf("Профиль найден, но не запустился: %v", err), fmt.Sprintf("❌ Ошибка запуска %s: %v", result.ProfileName, err))
-	}
-	winnerActivated = true
-	resumeAutoReconnect = true
-	if saveErr := engine.SaveLastProfile(result.ProfileName); saveErr != nil {
-		logger.Warnf("App", "Could not persist AutoTune winner: %v", saveErr)
-	}
-	logger.Infof("App", "AutoTune completed and activated: %s", result.ProfileName)
-	wailsruntime.EventsEmit(a.ctx, "autotune_log", fmt.Sprintf("✅ Запущен лучший профиль: %s (счёт: %d, восстановлено целей: %d)", result.ProfileName, result.Score, result.RecoveredTargets))
-	wailsruntime.EventsEmit(a.ctx, "autotune_complete", map[string]interface{}{
-		"success": true,
-		"profile": result.ProfileName,
-	})
-
-	return result.ProfileName
+	return result, nil
 }
 
 func (a *App) emitAutoTuneVNextProgress(ev VNextProgressEvent) {
@@ -1503,9 +1406,8 @@ func (a *App) GetAutoTuneVNextServicePresets() []VNextServicePreset {
 	return productVNextServicePresets()
 }
 
-// AutoTuneVNextServiceGraph runs bounded multi-host ServiceGraph discovery,
-// validation, and managed activation for a built-in service preset.
-func (a *App) AutoTuneVNextServiceGraph(presetID string) (VNextServiceGraphResult, error) {
+// AutoTuneVNextServiceGraph previews or revalidates and applies a specific strategy.
+func (a *App) AutoTuneVNextServiceGraph(presetID, applyStrategyID string) (VNextServiceGraphResult, error) {
 	if _, _, err := lookupProductServiceGraphPreset(presetID); err != nil {
 		return graphFailureResult(strings.TrimSpace(presetID), []string{}, string(autotunevnext.StatusPreflightFailed), "Неизвестный пресет сервиса.", "INVALID_SERVICE_PRESET"), err
 	}
@@ -1554,7 +1456,7 @@ func (a *App) AutoTuneVNextServiceGraph(presetID string) (VNextServiceGraphResul
 		a.emitAutoTuneVNextProgress(VNextProgressEvent{Stage: "complete", Message: "Ресурсы движка недоступны.", Percent: 100})
 		return graphFailureResult(strings.ToLower(strings.TrimSpace(presetID)), hosts, string(autotunevnext.StatusPreflightFailed), "Ресурсы движка недоступны.", "PRODUCT_ASSETS_UNAVAILABLE"), nil
 	}
-	res, err := service.RunServiceGraph(runCtx, presetID, a.emitAutoTuneVNextProgress)
+	res, err := service.RunServiceGraph(runCtx, presetID, applyStrategyID, a.emitAutoTuneVNextProgress)
 	if res.Applied {
 		a.startManagedVNextHealthMonitor(parent, service)
 	}
@@ -1726,104 +1628,12 @@ func (a *App) CancelAutoTune() {
 	}
 }
 
-func (a *App) GetLivePing() map[string]interface{} {
-	managed := a.GetAutoTuneVNextManagedStatus()
-	if a.manager.GetStatus() != providers.StatusRunning {
-		if managed.Active {
-			return map[string]interface{}{"active": true, "latency": 0, "status": "managed_active", "services": map[string]int64{}, "serviceStatus": map[string]string{}}
-		}
-		return map[string]interface{}{"active": true, "latency": 0, "status": "disconnected", "services": map[string]int64{}, "serviceStatus": map[string]string{}}
-	}
-	targets := []struct{ Name, URL string }{
-		{"YouTube", "https://www.youtube.com"},
-		{"Discord", "https://discord.com"},
-		{"Instagram", "https://www.instagram.com"},
-	}
-
-	ce := engine.NewConnectivityEngine(4 * time.Second)
-	results := make([]engine.ProbeResult, len(targets))
-	var wg sync.WaitGroup
-	for i, target := range targets {
-		wg.Add(1)
-		go func(index int, name, url string) {
-			defer wg.Done()
-			ctx, cancel := context.WithTimeout(a.ctx, 4*time.Second)
-			defer cancel()
-			result := ce.ProbeTLS(ctx, url)
-			result.Name = name
-			results[index] = result
-		}(i, target.Name, target.URL)
-	}
-	wg.Wait()
-
-	latency, status, services, serviceStatus := summarizeLivePingResults(results)
-	return map[string]interface{}{
-		"active":        true,
-		"latency":       latency,
-		"status":        status,
-		"services":      services,
-		"serviceStatus": serviceStatus,
-	}
-}
-
-func summarizeLivePingResults(results []engine.ProbeResult) (int64, string, map[string]int64, map[string]string) {
-	services := make(map[string]int64, len(results))
-	serviceStatus := make(map[string]string, len(results))
-	var minLatency time.Duration = -1
-	failureClasses := make(map[engine.FailureClass]bool)
-
-	for _, result := range results {
-		if result.Status == engine.StatusPass {
-			services[result.Name] = result.Latency.Milliseconds()
-			serviceStatus[result.Name] = "ok"
-			if minLatency == -1 || result.Latency < minLatency {
-				minLatency = result.Latency
-			}
-			continue
-		}
-
-		serviceStatus[result.Name] = string(result.Class)
-		failureClasses[result.Class] = true
-	}
-	if minLatency >= 0 {
-		return minLatency.Milliseconds(), "ok", services, serviceStatus
-	}
-	if len(failureClasses) == 1 {
-		for class := range failureClasses {
-			switch class {
-			case engine.FailDNS:
-				return 0, "dns_failure", services, serviceStatus
-			case engine.FailConnectTimeout:
-				return 0, "connect_timeout", services, serviceStatus
-			case engine.FailTLS:
-				return 0, "tls_failure", services, serviceStatus
-			case engine.FailHTTPStatus:
-				return 0, "http_failure", services, serviceStatus
-			}
-		}
-	}
-	return 0, "unreachable", services, serviceStatus
-}
-
 func (a *App) GetAppVersion() string {
 	return engine.Version
 }
 
 func (a *App) GetOSPlatform() string {
 	return runtime.GOOS
-}
-
-func (a *App) EnableAutoStart() error {
-	return engine.EnableAutoStart()
-}
-
-func (a *App) DisableAutoStart() error {
-	return engine.DisableAutoStart()
-}
-
-func (a *App) IsAutoStartEnabled() bool {
-	enabled, _ := engine.IsAutoStartEnabled()
-	return enabled
 }
 
 // QuitApp stops the engine and terminates the application process cleanly.
@@ -1857,39 +1667,14 @@ func (a *App) CheckPrivileges() bool {
 	return hasPriv
 }
 
-// CheckConflicts reports other DPI-bypass tools and VPN clients that would
-// fight Unbound over the same packets. The per-OS implementations live in
-// conflicts_{windows,linux,darwin}.go.
+// CheckConflicts reports network tools, not proof of a routing or driver conflict.
 func (a *App) CheckConflicts() []string {
-	return checkConflictsImpl()
-}
-
-// KillConflicts terminates killable DPI-bypass processes reported by
-// CheckConflicts while leaving external VPN/proxy clients untouched and
-// accurately reporting any active VPNs that require manual closure.
-func (a *App) KillConflicts() error {
-	logger := engine.GetLogger()
-	notifMgr := engine.GetNotificationManager()
-
-	logger.Info("App", "Выполняем завершение конфликтующих процессов...")
-
-	skipped, err := appResolveConflicts()
-	if err != nil {
-		logger.Errorf("App", "Failed to terminate conflicting processes: %v", err)
-		notifMgr.Error("Ошибка", fmt.Sprintf("Не удалось остановить конфликтующие процессы: %v", err))
-		return err
-	}
-
-	if len(skipped) > 0 {
-		list := strings.Join(skipped, ", ")
-		logger.Warnf("App", "Конфликтующие процессы DPI остановлены; пропущены внешние VPN/прокси (требуется ручное закрытие): %s", list)
-		notifMgr.Warning("Внешние VPN не остановлены", fmt.Sprintf("Процессы обхода DPI остановлены, но активны внешние VPN/прокси (%s) — закройте их вручную.", list))
-		return nil
-	}
-
-	logger.Info("App", "Конфликтующие процессы обхода и драйверы остановлены")
-	notifMgr.Success("Конфликты устранены", "Все конфликтующие процессы обхода и драйверы остановлены")
-	return nil
+	tools := checkConflictsImpl()
+	a.health.mu.Lock()
+	a.health.toolsDetected = len(tools) > 0
+	a.health.toolsChecked = time.Now()
+	a.health.mu.Unlock()
+	return tools
 }
 
 func (a *App) ShowNotification(title string, message string) {
@@ -1951,12 +1736,7 @@ func (a *App) SaveBypassList(name string, content string) error {
 	if !editableLists[name] {
 		return fmt.Errorf("file access denied")
 	}
-	listsDir, err := engine.GetListsDir()
-	if err != nil {
-		return err
-	}
-	path := filepath.Join(listsDir, name)
-	return os.WriteFile(path, []byte(content), 0644)
+	return engine.SaveUserList(name, content)
 }
 
 func (a *App) SaveCustomScript(content string) error {
@@ -1985,7 +1765,7 @@ func (a *App) ExportLogs(content string) (bool, error) {
 		return false, nil // user cancelled
 	}
 
-	err = os.WriteFile(filePath, []byte(content), 0644)
+	err = engine.WritePrivateFile(filePath, []byte(engine.SanitizeReportText(content)))
 	if err != nil {
 		return false, err
 	}
@@ -1993,18 +1773,31 @@ func (a *App) ExportLogs(content string) (bool, error) {
 	return true, nil
 }
 
-// SetSecureDNS points the active physical network interfaces at the configured
-// system DNS resolvers (1.1.1.1 / 1.0.0.1) or restores prior settings. The
-// per-OS implementations live in securedns_{windows,linux,darwin}.go.
-func (a *App) SetSecureDNS(enabled bool) error {
-	return appSetSecureDNS(enabled)
+func (a *App) GetDNSStatus() (string, error) {
+	return dnsStatus()
 }
 
-// IsSecureDNSEnabled reports whether the active interfaces currently resolve
-// through the Cloudflare servers set by SetSecureDNS.
-func (a *App) IsSecureDNSEnabled() bool {
-	return isSecureDNSEnabledImpl()
+// RecoverDNS handles an interrupted operation even if the preference is
+// already off. Normal changes must go through SaveSettings.
+func (a *App) RecoverDNS() error {
+	a.settingsMu.Lock()
+	defer a.settingsMu.Unlock()
+	s, err := engine.GetSettings()
+	if err != nil {
+		return err
+	}
+	if s.SecureDNS {
+		return errors.New("сначала отключите системный DNS в настройках")
+	}
+	release, err := engine.GetCoordinator().Acquire(engine.OpNetworkSettings, "dns-recovery", false)
+	if err != nil {
+		return err
+	}
+	defer release()
+	defer a.health.reset()
+	return appSetSecureDNS(false)
 }
+
 func (a *App) VerifyEngineAssets() engine.AssetVerificationResult {
 	return engine.VerifyAssets()
 }
@@ -2013,11 +1806,19 @@ func (a *App) VerifyEngineAssets() engine.AssetVerificationResult {
 // QoA: Auto-reconnect
 // ──────────────────────────────────────────────────────────────────────────────
 
-// AutoReconnectMonitor starts a goroutine that monitors connectivity and
-// falls back to the next profile if the current one becomes blocked.
-// Only one monitor runs at a time; calling again cancels the previous one.
-// Stops after maxCycles full rotations through all profiles.
-func (a *App) AutoReconnectMonitor() {
+func (a *App) resumeAutoReconnect() {
+	if a.manager.GetStatus() != providers.StatusRunning {
+		return
+	}
+	settings, err := engine.GetSettings()
+	if err == nil && settings.AutoReconnect {
+		a.startAutoReconnect()
+	}
+}
+
+// A network probe cannot distinguish a crashed engine from a DNS, route or
+// service outage. Only restart a confirmed exited process, never rotate profiles.
+func (a *App) startAutoReconnect() {
 	a.mu.Lock()
 	if a.closing || a.autoTuneCancel != nil || a.profileChange {
 		a.mu.Unlock()
@@ -2043,117 +1844,64 @@ func (a *App) AutoReconnectMonitor() {
 			}
 			a.mu.Unlock()
 		}()
-		maxBlocked := 6
-		blockedCount := 0
-		maxCycles := 2
-		cyclesDone := 0
-		switchCount := 0
-		lastSwitch := time.Time{}
-		cooldown := 60 * time.Second
-		checkInterval := 15 * time.Second
-		ticker := time.NewTicker(checkInterval)
+		ticker := time.NewTicker(5 * time.Second)
 		defer ticker.Stop()
-
-		logger := engine.GetLogger()
-		logger.Info("AutoReconnect", "Monitor started")
-
 		for {
 			select {
 			case <-ctx.Done():
-				logger.Info("AutoReconnect", "Monitor stopped")
 				return
 			case <-ticker.C:
-			}
-			// Respect cooldown after a switch
-			if !lastSwitch.IsZero() && time.Since(lastSwitch) < cooldown {
-				continue
-			}
-			if a.manager.GetStatus() != providers.StatusRunning {
-				blockedCount = 0
-				continue
-			}
-			ping := a.GetLivePing()
-			status, _ := ping["status"].(string)
-			services, _ := ping["services"].(map[string]int64)
-
-			// Gaming / Discord protection: if Discord or YouTube is responding,
-			// connection is NOT blocked — do not disconnect user's active call!
-			hasWorkingService := false
-			if services != nil {
-				if lat, ok := services["Discord"]; ok && lat > 0 {
-					hasWorkingService = true
-				}
-				if lat, ok := services["YouTube"]; ok && lat > 0 {
-					hasWorkingService = true
-				}
-			}
-
-			if (status == "blocked" || status == "disconnected") && !hasWorkingService {
-				blockedCount++
-			} else {
-				blockedCount = 0
-				continue
-			}
-
-			if blockedCount >= maxBlocked {
-				names := a.manager.GetEngineNames()
-				if len(names) == 0 {
-					blockedCount = 0
-					continue
-				}
-				profiles := a.manager.GetProfiles(names[0])
-				if len(profiles) < 2 {
-					blockedCount = 0
-					continue
-				}
-				// Track cycles: each time we wrap around, increment cyclesDone
-				currentIndex := -1
-				currentName := a.manager.CurrentProfileName(names[0])
-				for i, p := range profiles {
-					if p == currentName {
-						currentIndex = i
-						break
-					}
-				}
-				nextIndex := (currentIndex + 1) % len(profiles)
-				if nextIndex == 0 && switchCount > 0 {
-					cyclesDone++
-				}
-				if cyclesDone >= maxCycles {
-					logger.Warn("AutoReconnect", fmt.Sprintf("All %d profiles blocked after %d full cycles, stopping monitor.", len(profiles), maxCycles))
-					wailsruntime.EventsEmit(a.ctx, "autotune_log", "❌ Все профили заблокированы. Авто-реконнект остановлен.")
-					wailsruntime.EventsEmit(a.ctx, "profile_error", "Все профили заблокированы после "+fmt.Sprintf("%d", maxCycles)+" циклов")
+				if a.recoverExitedProfile(ctx) {
 					return
 				}
-				logger.Warn("AutoReconnect", fmt.Sprintf("Profile blocked for %d consecutive checks, switching...", blockedCount))
-				wailsruntime.EventsEmit(a.ctx, "autotune_log", "⚠️ Профиль заблокирован, переключаем...")
-				_ = a.manager.Stop()
-				select {
-				case <-ctx.Done():
-					return
-				case <-time.After(500 * time.Millisecond):
-				}
-				next := profiles[nextIndex]
-				if err := ctx.Err(); err != nil {
-					return
-				}
-				if err := a.manager.Start(ctx, names[0], next); err != nil {
-					logger.Error("AutoReconnect", fmt.Sprintf("Failed to start %s: %v", next, err))
-				} else {
-					logger.Info("AutoReconnect", fmt.Sprintf("Switched to profile: %s", next))
-					wailsruntime.EventsEmit(a.ctx, "autotune_log", fmt.Sprintf("✅ Переключено на профиль: %s", next))
-					wailsruntime.EventsEmit(a.ctx, "profile_changed", next)
-				}
-				switchCount++
-				lastSwitch = time.Now()
-				blockedCount = 0
 			}
 		}
 	}()
 }
 
-// StopAutoReconnect cancels the auto-reconnect monitor if running.
-func (a *App) StopAutoReconnect() {
+// Returns true after an attempt or when this monitor has lost ownership.
+func (a *App) recoverExitedProfile(ctx context.Context) bool {
+	if ctx.Err() != nil {
+		return true
+	}
+	if !a.profileChangeMu.TryLock() {
+		return false
+	}
+	defer a.profileChangeMu.Unlock()
+	a.mu.Lock()
+	stop := a.closing || a.profileChange || a.autoTuneCancel != nil
+	a.mu.Unlock()
+	if stop || ctx.Err() != nil {
+		return true
+	}
+	switch a.manager.GetStatus() {
+	case providers.StatusStopped, providers.StatusError:
+	default:
+		return false
+	}
+	managed := a.GetAutoTuneVNextManagedStatus()
+	if managed.Active || managed.State == "STATE_RESTORE_FAILED" {
+		return true
+	}
+	release, err := engine.GetCoordinator().Acquire(engine.OpAutoReconnect, "same-profile", false)
+	if err != nil {
+		return false
+	}
+	defer release()
+	restarted, err := a.manager.RestartExited(ctx)
+	if err != nil {
+		engine.GetLogger().Errorf("AutoReconnect", "Restart failed: %v", err)
+		appRuntimeEventsEmit(a.ctx, "profile_error", "Не удалось перезапустить движок. Проверьте диагностику.")
+	} else if restarted {
+		appRuntimeEventsEmit(a.ctx, "notification", map[string]string{
+			"type": "info", "title": "Движок перезапущен", "message": "После неожиданного завершения запущен тот же профиль.",
+		})
+	}
+	a.TriggerTrayUpdate()
+	return true
+}
+
+func (a *App) stopAutoReconnect() {
 	a.mu.Lock()
 	cancel := a.autoReconnectCancel
 	a.mu.Unlock()
@@ -2167,29 +1915,7 @@ func (a *App) StopAutoReconnect() {
 // ──────────────────────────────────────────────────────────────────────────────
 
 func (a *App) ToggleFavoriteProfile(profile string) ([]string, error) {
-	s, err := engine.GetSettings()
-	if err != nil {
-		return nil, err
-	}
-	if s.FavoriteProfiles == nil {
-		s.FavoriteProfiles = []string{}
-	}
-	found := -1
-	for i, f := range s.FavoriteProfiles {
-		if f == profile {
-			found = i
-			break
-		}
-	}
-	if found >= 0 {
-		s.FavoriteProfiles = append(s.FavoriteProfiles[:found], s.FavoriteProfiles[found+1:]...)
-	} else {
-		s.FavoriteProfiles = append(s.FavoriteProfiles, profile)
-	}
-	if err := engine.SaveSettings(s); err != nil {
-		return nil, err
-	}
-	return s.FavoriteProfiles, nil
+	return engine.ToggleFavorite(profile)
 }
 
 func (a *App) GetFavoriteProfiles() []string {
@@ -2216,7 +1942,7 @@ func (a *App) GenerateDiagnosticReport() string {
 	report += "## Engine Status\n"
 	report += fmt.Sprintf("- Status: %s\n", string(a.manager.GetStatus()))
 	report += fmt.Sprintf("- Privileges: %v\n", a.CheckPrivileges())
-	report += fmt.Sprintf("- SecureDNS: %v\n\n", a.IsSecureDNSEnabled())
+	report += fmt.Sprintf("- Системный DNS: %s\n\n", dnsStatusLabel())
 
 	// Profiles
 	report += "## Available Profiles\n"
@@ -2227,11 +1953,10 @@ func (a *App) GenerateDiagnosticReport() string {
 	}
 	report += "\n"
 
-	// Conflicts
-	report += "## Conflict Detection\n"
+	report += "## Network environment (not proof of a conflict)\n"
 	conflicts := a.CheckConflicts()
 	if len(conflicts) == 0 {
-		report += "- No conflicts detected\n"
+		report += "- No known network tools detected\n"
 	} else {
 		for _, c := range conflicts {
 			report += fmt.Sprintf("- %s\n", c)
@@ -2239,25 +1964,12 @@ func (a *App) GenerateDiagnosticReport() string {
 	}
 	report += "\n"
 
-	// Connectivity probe
-	report += "## Connectivity Probe\n"
-	targets := []struct{ Name, URL string }{
-		{"YouTube", "https://www.youtube.com"},
-		{"Discord", "https://discord.com"},
-		{"Instagram", "https://www.instagram.com"},
-		{"Cloudflare", "https://1.1.1.1"},
+	// Export never runs a second set of probes or disturbs active measurements.
+	if state := a.GetDoctorRunState(""); state != nil && state.Status == "completed" && state.Result != nil {
+		report += "## Last completed Doctor run (historical snapshot)\n" + state.Result.FormatMarkdownReport() + "\n"
+	} else {
+		report += "## Connectivity\nNo completed Doctor run. Open Diagnostics before exporting for network results.\n\n"
 	}
-	for _, t := range targets {
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		lat, err := engine.SimplePing(ctx, t.URL)
-		cancel()
-		if err == nil {
-			report += fmt.Sprintf("- %s: OK (%dms)\n", t.Name, lat.Milliseconds())
-		} else {
-			report += fmt.Sprintf("- %s: FAIL (%v)\n", t.Name, err)
-		}
-	}
-	report += "\n"
 
 	// Asset verification
 	report += "## Asset Integrity\n"
@@ -2269,87 +1981,16 @@ func (a *App) GenerateDiagnosticReport() string {
 	}
 	report += "\n"
 
-	// Recent logs
-	report += "## Recent Logs (last 30)\n"
-	logs := logger.GetEntriesFormatted()
-	start := 0
-	if len(logs) > 30 {
-		start = len(logs) - 30
-	}
-	for _, l := range logs[start:] {
-		report += fmt.Sprintf("```\n%s\n```\n", l)
-	}
-
 	logger.Info("Diagnostic", "Report generated")
-	return report
+	return engine.SanitizeReportText(report)
 }
 
 // ──────────────────────────────────────────────────────────────────────────────
-// QoA: Hostlist auto-update
+// QoA: Manual hostlist update
 // ──────────────────────────────────────────────────────────────────────────────
 
 func (a *App) UpdateHostlistsNow() (string, error) {
-	logger := engine.GetLogger()
-	logger.Info("Hostlists", "Manual hostlist update triggered")
-	if err := providers.SyncHostlists(); err != nil {
-		logger.Errorf("Hostlists", "Update failed: %v", err)
-		return "", err
-	}
-	logger.Info("Hostlists", "Hostlists updated successfully")
-	return "Hostlists updated", nil
-}
-
-// ──────────────────────────────────────────────────────────────────────────────
-// QoA: Ping history persistence
-// ──────────────────────────────────────────────────────────────────────────────
-
-const pingHistoryFile = "ping_history.json"
-const maxPingHistory = 100
-
-type PingRecord struct {
-	Timestamp int64  `json:"ts"`
-	Latency   int64  `json:"lat"`
-	Status    string `json:"st"`
-}
-
-func (a *App) SavePingHistory(latency int64, status string) {
-	a.updateCachedPing(latency, status)
-	path, err := engine.GetConfigDir()
-	if err != nil {
-		return
-	}
-	filePath := filepath.Join(path, pingHistoryFile)
-
-	var records []PingRecord
-	data, err := os.ReadFile(filePath)
-	if err == nil {
-		_ = json.Unmarshal(data, &records)
-	}
-	records = append(records, PingRecord{
-		Timestamp: time.Now().Unix(),
-		Latency:   latency,
-		Status:    status,
-	})
-	if len(records) > maxPingHistory {
-		records = records[len(records)-maxPingHistory:]
-	}
-	out, _ := json.Marshal(records)
-	_ = os.WriteFile(filePath, out, 0644)
-}
-
-func (a *App) LoadPingHistory() []PingRecord {
-	path, err := engine.GetConfigDir()
-	if err != nil {
-		return nil
-	}
-	filePath := filepath.Join(path, pingHistoryFile)
-	data, err := os.ReadFile(filePath)
-	if err != nil {
-		return nil
-	}
-	var records []PingRecord
-	_ = json.Unmarshal(data, &records)
-	return records
+	return engine.UpdateHostlists(a.ctx)
 }
 
 // ──────────────────────────────────────────────────────────────────────────────

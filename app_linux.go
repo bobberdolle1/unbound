@@ -39,9 +39,7 @@ func registerOSProviders(a *App, assets *engine.AssetPaths) {
 	provider := providers.NewZapretLinuxProvider(binPath, assets.LuaDir, assets.EngineSHA256)
 
 	if cb, ok := provider.(providers.BypassProviderWithCallbacks); ok {
-		cb.SetStatusCallback(func(status providers.Status) {
-			runtime.EventsEmit(a.ctx, "status_changed", status)
-		})
+		cb.SetStatusCallback(a.providerStatusChanged)
 		cb.SetLogCallback(func(line string) {
 			runtime.EventsEmit(a.ctx, "engine_log", line)
 		})

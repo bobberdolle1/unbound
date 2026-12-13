@@ -39,10 +39,11 @@ func main() {
 	}
 	cliMode := flag.Bool("cli", false, "Run in headless CLI mode")
 	profileName := flag.String("profile", "", "Profile to use in CLI mode (default: interactive selection)")
-	autoTuneMode := flag.Bool("autotune", false, "Run AutoTune benchmark in CLI mode and start the best profile")
+	autoTuneMode := flag.Bool("autotune", false, "Start a profile only if it restores TLS targets without regressions")
 	autoTuneVNextMode := flag.Bool("autotune-vnext", false, "Run experimental AutoTune vNext without activating a selected strategy")
 	autoTuneVNextTarget := flag.String("autotune-vnext-target", "", "Explicit HTTPS target for --autotune-vnext")
 	servicePreset := flag.String("service-preset", "", "Bounded multi-host service preset for --autotune-vnext (youtube or discord)")
+	applyServiceStrategy := flag.String("apply-service-strategy", "", "Revalidate and temporarily run this service strategy ID (requires --run-duration)")
 	testMode := flag.Bool("test", false, "Run quick connectivity diagnostic probe for targets and exit")
 	observeURL := flag.String("observe", "", "Run a read-only TCP/TLS/HTTP observation for an HTTPS URL")
 	observeProtocol := flag.String("observe-protocol", "tcp", "Observation transport: tcp or quic")
@@ -70,7 +71,7 @@ func main() {
 		flag.PrintDefaults()
 		fmt.Println("\nExamples:")
 		fmt.Println("  unbound --cli                                Run headless CLI mode")
-		fmt.Println("  unbound --cli --autotune                     Run AutoTune in CLI and start best profile")
+		fmt.Println("  unbound --cli --autotune                     Start a profile only on improvement")
 		fmt.Println("  unbound --cli --autotune-vnext --autotune-vnext-target https://example.com")
 		fmt.Println("  unbound --cli --autotune-vnext --service-preset youtube")
 		fmt.Println("  unbound --cli --profile=\"Alternative 2\"       Start CLI with specific profile")
@@ -83,6 +84,9 @@ func main() {
 	}
 
 	flag.Parse()
+	if err := validateServiceApply(*autoTuneVNextMode, *servicePreset, *applyServiceStrategy, *runDuration); err != nil {
+		log.Fatal(err)
+	}
 	if !isBindingsBuild() {
 		if relaunched, err := relaunchElevatedIfNeeded(requiresElevationForMode(*showVersion, *testMode, *observeURL != "", len(attributeFiles) > 0, *listProfiles, *cliMode, *autoTuneMode || *autoTuneVNextMode, *installService, *uninstallService, *controlMode, *acceptanceTest)); err != nil {
 			log.Fatalf("Failed to request administrator privileges: %v", err)
@@ -123,7 +127,7 @@ func main() {
 	}
 
 	if *installService {
-		if err := engine.EnableAutoStart(); err != nil {
+		if err := setAutoStartCLI(true); err != nil {
 			log.Fatalf("Failed to enable auto-start: %v", err)
 		}
 		fmt.Println("✓ Auto-start enabled successfully")
@@ -131,7 +135,7 @@ func main() {
 	}
 
 	if *uninstallService {
-		if err := engine.DisableAutoStart(); err != nil {
+		if err := setAutoStartCLI(false); err != nil {
 			log.Fatalf("Failed to disable auto-start: %v", err)
 		}
 		fmt.Println("✓ Auto-start disabled successfully")
@@ -152,7 +156,7 @@ func main() {
 	}
 
 	if *cliMode || *autoTuneMode || *autoTuneVNextMode {
-		runHeadlessMode(*profileName, *autoTuneMode, *autoTuneVNextMode, *autoTuneVNextTarget, *servicePreset, autoTuneVNextControls, *debugMode, *runDuration)
+		runHeadlessMode(*profileName, *autoTuneMode, *autoTuneVNextMode, *autoTuneVNextTarget, *servicePreset, *applyServiceStrategy, autoTuneVNextControls, *debugMode, *runDuration)
 		return
 	}
 	app := NewApp()
@@ -433,7 +437,25 @@ func validateAutoTuneVNextCLIOptions(runAutoTune, runAutoTuneVNext bool, autoTun
 	return nil
 }
 
-func runHeadlessMode(profileName string, runAutoTune, runAutoTuneVNext bool, autoTuneVNextTarget, servicePreset string, autoTuneVNextControls stringList, debugMode bool, runDuration time.Duration) {
+func validateServiceApply(vnext bool, preset, id string, duration time.Duration) error {
+	if id == "" {
+		return nil
+	}
+	if !vnext || strings.TrimSpace(preset) == "" || duration <= 0 {
+		return errors.New("--apply-service-strategy requires --autotune-vnext, --service-preset and a positive --run-duration")
+	}
+	spec, _, err := lookupProductServiceGraphPreset(preset)
+	if err != nil {
+		return err
+	}
+	catalog, err := productionVNextStrategyCatalog(spec.Nodes[0].Host)
+	if err != nil || indexOfCatalogStrategy(catalog, id) < 0 {
+		return errors.New("unknown service strategy ID")
+	}
+	return nil
+}
+
+func runHeadlessMode(profileName string, runAutoTune, runAutoTuneVNext bool, autoTuneVNextTarget, servicePreset, applyServiceStrategy string, autoTuneVNextControls stringList, debugMode bool, runDuration time.Duration) {
 	attachConsole()
 
 	if err := validateAutoTuneVNextCLIOptions(runAutoTune, runAutoTuneVNext, autoTuneVNextTarget, servicePreset); err != nil {
@@ -460,34 +482,37 @@ func runHeadlessMode(profileName string, runAutoTune, runAutoTuneVNext bool, aut
 		}
 	}
 
-	// Ensure dynamic lists exist
-	fmt.Println("Checking for updated bypass lists...")
-	if err := engine.EnsureListsExist(); err != nil {
-		fmt.Printf("Warning: Failed to update lists: %v\n", err)
-	}
-
 	manager, assets := newHeadlessManager(debugMode)
 	defer func() { _ = engine.CleanupExtractedAssets() }()
 	if runAutoTuneVNext {
 		svc := newProductVNextService(manager, assets)
 		if strings.TrimSpace(servicePreset) != "" {
-			result, err := svc.RunServiceGraph(context.Background(), servicePreset, nil)
+			if applyServiceStrategy != "" {
+				if _, exists, err := loadVNextManagedState(); err != nil || exists {
+					log.Fatal("temporary activation requires no saved single-host strategy")
+				}
+				if _, exists, err := loadVNextGraphState(); err != nil || exists {
+					log.Fatal("temporary activation requires no saved service strategy")
+				}
+			}
+			ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+			defer stop()
+			result, err := svc.RunServiceGraph(ctx, servicePreset, applyServiceStrategy, nil)
 			if err != nil {
 				log.Fatalf("AutoTune vNext service preset failed: %v", err)
 			}
 			if result.Applied {
-				if runDuration > 0 {
-					sigChan := make(chan os.Signal, 1)
-					signal.Notify(sigChan, os.Interrupt, syscall.SIGTERM)
-					timer := time.NewTimer(runDuration)
-					select {
-					case <-sigChan:
-					case <-timer.C:
-					}
-					timer.Stop()
-					signal.Stop(sigChan)
+				timer := time.NewTimer(runDuration)
+				select {
+				case <-ctx.Done():
+				case <-timer.C:
 				}
-				_ = svc.RevertServiceGraph(context.Background())
+				timer.Stop()
+				if err := svc.RevertServiceGraph(context.Background()); err != nil {
+					log.Fatalf("ServiceGraph restore failed: %v", err)
+				}
+				result.Applied = false
+				result.Summary = "Временная стратегия отключена, исходное состояние восстановлено."
 			}
 			if err := json.NewEncoder(os.Stdout).Encode(result); err != nil {
 				log.Fatalf("encode AutoTune vNext service graph result: %v", err)
@@ -544,6 +569,10 @@ func runHeadlessMode(profileName string, runAutoTune, runAutoTuneVNext bool, aut
 		}
 		payload, _ := json.Marshal(result)
 		fmt.Printf("AUTOTUNE_RESULT_JSON=%s\n", payload)
+		if result.NoActionNeeded {
+			fmt.Println(result.Explanation)
+			return
+		}
 		fmt.Printf("✅ AutoTune completed! Best profile: %s (score: %d)\n", result.ProfileName, result.Score)
 		profileName = result.ProfileName
 	} else if profileName != "" {
@@ -579,6 +608,10 @@ func runHeadlessMode(profileName string, runAutoTune, runAutoTuneVNext bool, aut
 			result, err := engine.RunAutoTuneV2WithContext(context.Background(), provider, allProfiles)
 			if err != nil {
 				log.Fatalf("AutoTune failed: %v", err)
+			}
+			if result.NoActionNeeded {
+				fmt.Println(result.Explanation)
+				return
 			}
 			profileName = result.ProfileName
 		} else {
@@ -776,29 +809,46 @@ func editBypassListCLI(listName string) {
 	}
 }
 
+func setAutoStartCLI(enabled bool) error {
+	app := NewApp()
+	s, err := app.GetSettings()
+	if err != nil {
+		return err
+	}
+	if s.AutoStart == enabled {
+		return appApplyAutoStart(enabled)
+	}
+	s.AutoStart = enabled
+	return app.SaveSettings(s)
+}
+
 func toggleSecureDNSCLI() {
-	enabled := isSecureDNSEnabledImpl()
-	newState := !enabled
-	if err := setSecureDNSImpl(newState); err != nil {
-		fmt.Printf("❌ Ошибка переключения системного DNS: %v\n", err)
+	app := NewApp()
+	s, err := app.GetSettings()
+	if err == nil {
+		path, pathErr := dnsPath()
+		if pathErr != nil {
+			err = pathErr
+		} else if j, loadErr := loadDNS(path); loadErr != nil {
+			err = loadErr
+		} else if j != nil && !s.SecureDNS {
+			err = app.RecoverDNS()
+		} else {
+			s.SecureDNS = !s.SecureDNS
+			err = app.SaveSettings(s)
+		}
+	}
+	if err != nil {
+		fmt.Printf("Ошибка переключения системного DNS: %v\n", err)
 		return
 	}
-	servers := strings.Join(engine.SecureDNSServers, " / ")
-	if newState {
-		fmt.Printf("✓ Системный DNS (%s) успешно включён!\n", servers)
-	} else {
-		fmt.Println("✓ Системный DNS выключен (возвращены исходные настройки DNS).")
-	}
+	fmt.Println("Системный DNS:", dnsStatusLabel())
 }
 
 func runControlCenterMenu(debugMode bool) {
 	attachConsole()
 	for {
-		servers := strings.Join(engine.SecureDNSServers, " / ")
-		dnsStatus := "отключен"
-		if isSecureDNSEnabledImpl() {
-			dnsStatus = fmt.Sprintf("ВКЛЮЧЁН (системный DNS %s)", servers)
-		}
+		dnsStatus := dnsStatusLabel()
 
 		fmt.Println("\n===================================================")
 		fmt.Printf("  🚀 UNBOUND CONTROL CENTER v%s (%s/%s)\n", engine.Version, runtime.GOOS, runtime.GOARCH)
@@ -811,13 +861,12 @@ func runControlCenterMenu(debugMode bool) {
 		fmt.Println(" [6] Редактировать список YouTube (youtube.txt)")
 		fmt.Println(" [7] Редактировать список Discord (discord.txt)")
 		fmt.Println(" [8] Редактировать список исключений (ipset-exclude.txt)")
-		fmt.Printf(" [9] Переключить системный DNS (%s) [Текущий статус: %s]\n", servers, dnsStatus)
-		fmt.Println(" [10] Проверить конфликты и статус")
+		fmt.Printf(" [9] Переключить системный DNS (%s) [Текущий статус: %s]\n", strings.Join(engine.GetSecureDNSServers(), " / "), dnsStatus)
+		fmt.Println(" [10] Проверить сетевое окружение")
 		fmt.Println(" [11] Очистить кэш Discord")
-		fmt.Println(" [12] Остановить все процессы обхода и сбросить драйверы")
-		fmt.Println(" [13] Выход")
+		fmt.Println(" [12] Выход")
 		fmt.Println("===================================================")
-		fmt.Print("Выберите пункт меню (1-13): ")
+		fmt.Print("Выберите пункт меню (1-12): ")
 
 		var choice string
 		fmt.Scanln(&choice)
@@ -825,21 +874,21 @@ func runControlCenterMenu(debugMode bool) {
 
 		switch choice {
 		case "1":
-			runHeadlessMode("", true, false, "", "", nil, debugMode, 0)
+			runHeadlessMode("", true, false, "", "", "", nil, debugMode, 0)
 			return
 		case "2":
-			runHeadlessMode("", false, false, "", "", nil, debugMode, 0)
+			runHeadlessMode("", false, false, "", "", "", nil, debugMode, 0)
 			return
 		case "3":
 			runTestProbe()
 		case "4":
-			if err := engine.EnableAutoStart(); err != nil {
+			if err := setAutoStartCLI(true); err != nil {
 				fmt.Printf("❌ Ошибка установки автозапуска: %v\n", err)
 			} else {
 				fmt.Println("✓ Автозапуск успешно установлен!")
 			}
 		case "5":
-			if err := engine.DisableAutoStart(); err != nil {
+			if err := setAutoStartCLI(false); err != nil {
 				fmt.Printf("❌ Ошибка удаления автозапуска: %v\n", err)
 			} else {
 				fmt.Println("✓ Автозапуск успешно удалён!")
@@ -855,9 +904,9 @@ func runControlCenterMenu(debugMode bool) {
 		case "10":
 			conflicts := checkConflictsImpl()
 			if len(conflicts) == 0 {
-				fmt.Println("✓ Конфликтующие процессы не обнаружены.")
+				fmt.Println("Известные сетевые инструменты не обнаружены.")
 			} else {
-				fmt.Println("⚠️ Обнаружены конфликты:")
+				fmt.Println("Сетевое окружение (не означает конфликт):")
 				for _, c := range conflicts {
 					fmt.Println("  ", c)
 				}
@@ -873,13 +922,6 @@ func runControlCenterMenu(debugMode bool) {
 				fmt.Println("✓ Кэш Discord очищен!")
 			}
 		case "12":
-			app := NewApp()
-			if err := app.KillWinws2(); err != nil {
-				fmt.Printf("❌ Ошибка остановки процессов: %v\n", err)
-			} else {
-				fmt.Println("✓ Все процессы остановлены и правила сброшены!")
-			}
-		case "13":
 			return
 		default:
 			fmt.Println("Неверный выбор, попробуйте снова.")

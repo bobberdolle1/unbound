@@ -51,7 +51,7 @@ func TestE2EBypassMatrix(t *testing.T) {
 		t.Fatalf("Failed to setup test environment: %v", err)
 	}
 
-	provider := providers.NewZapret2WindowsProvider(binPath, luaDir, "", engineSHA256, true, false)
+	provider := providers.NewZapret2WindowsProvider(binPath, luaDir, engineSHA256, true)
 
 	profiles := engine.GetProfiles(luaDir)
 	for _, profile := range profiles {

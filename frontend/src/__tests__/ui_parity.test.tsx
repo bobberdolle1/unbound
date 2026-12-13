@@ -6,7 +6,9 @@ import { AppNavigation } from '../components/shell/AppNavigation';
 
 describe('UI Parity & Precision Monochrome Tests', () => {
   it('renders PlatformTitlebar with U-Break logo and ADMIN badge on Windows', () => {
-    const { container } = render(<PlatformTitlebar platform="windows" appVersion="0.3.0" />);
+    const { container, rerender } = render(<PlatformTitlebar platform="windows" appVersion="0.3.0" />);
+    expect(screen.queryByText('ADMIN')).toBeNull();
+    rerender(<PlatformTitlebar platform="windows" appVersion="0.3.0" privilegeError="" />);
     expect(screen.getByText('UNBOUND Refresh')).toBeDefined();
     expect(screen.getByText('ADMIN')).toBeDefined();
     const svgs = container.querySelectorAll('svg');
@@ -42,15 +44,14 @@ describe('UI Parity & Precision Monochrome Tests', () => {
         selectedEngine="zapret"
         handleToggleFavorite={() => {}}
         favoriteProfiles={[]}
-        handleAutoTune={() => {}}
         openAutoTuneVNext={() => {}}
         vNextRunning={false}
         isScanning={false}
         scanProgress=""
         autotuneProgress={null}
         handleCancelAutoTune={() => {}}
-        livePingData={{ active: false, latency: 0, status: 'stopped' }}
-        pingHistory={[]}
+        serviceHealth={{ status: 'stopped', checkedAt: 0, services: {}, serviceStatus: {}, uncertain: false }}
+        onOpenDiagnostics={() => {}}
       />
     );
     expect(screen.getByText('Автоподбор стратегии')).toBeDefined();
@@ -60,7 +61,7 @@ describe('UI Parity & Precision Monochrome Tests', () => {
   it('renders full navigation labels for desktop viewports', () => {
     render(<AppNavigation activeTab="main" onTabChange={() => {}} />);
     expect(screen.getAllByText('Главная').length).toBeGreaterThan(0);
-    expect(screen.getByText('Профили & LUA')).toBeDefined();
+    expect(screen.getByRole('button', { name: 'Профили' })).toBeDefined();
     expect(screen.getByText('Списки обхода')).toBeDefined();
     expect(screen.getAllByText('Настройки').length).toBeGreaterThan(0);
   });

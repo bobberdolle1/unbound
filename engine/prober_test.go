@@ -24,7 +24,7 @@ func TestBypassRouting(t *testing.T) {
 		t.Fatalf("Failed to extract assets: %v", err)
 	}
 
-	provider := providers.NewZapret2WindowsProvider(assets.BinDir, assets.LuaDir, assets.ListDir, assets.EngineSHA256, false, true)
+	provider := providers.NewZapret2WindowsProvider(assets.BinDir, assets.LuaDir, assets.EngineSHA256, false)
 	RegisterWindowsProfileCatalog(provider, assets.LuaDir)
 
 	hasPriv, err := provider.CheckPrivileges()

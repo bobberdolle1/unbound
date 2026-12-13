@@ -229,15 +229,19 @@ func aggregateServiceScope(edges []EdgeEvidence) ServiceScopeValidation {
 		case EdgeTargetRegression:
 			result.Failed++
 			result.Status = ServiceScopeTargetRegression
-			return result
 		default:
 			result.Inconclusive++
 		}
 	}
+	if result.Status == ServiceScopeTargetRegression {
+		return result
+	}
 	if result.Failed > 0 {
 		result.Status = ServiceScopeStillFailing
-	} else if result.Inconclusive > 0 || result.Fixed == 0 {
+	} else if result.Inconclusive > 0 {
 		result.Status = ServiceScopeInconclusive
+	} else if result.Fixed == 0 {
+		result.Status = ServiceScopeNoActionNeeded
 	} else {
 		result.Status = ServiceScopeVerifiedFixed
 	}

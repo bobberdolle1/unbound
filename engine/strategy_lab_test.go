@@ -128,6 +128,7 @@ func TestRunStrategyLabBaselineReachableEarlyExit(t *testing.T) {
 }
 
 func TestSaveDiscoveredProfileJSON(t *testing.T) {
+	defer SetConfigDirForTest(t.TempDir())()
 	tempFile := filepath.Join(t.TempDir(), "discovered_profiles.json")
 	cleanup := SetDiscoveredProfilesPathForTest(tempFile)
 	defer cleanup()
@@ -141,7 +142,7 @@ func TestSaveDiscoveredProfileJSON(t *testing.T) {
 		Source:         "test",
 	}
 
-	err := SaveDiscoveredProfile("My Discovered Profile", cand, "example.com")
+	_, err := SaveDiscoveredProfile("My Discovered Profile", cand, "example.com")
 	if err != nil {
 		t.Fatalf("SaveDiscoveredProfile failed: %v", err)
 	}
@@ -639,6 +640,7 @@ func TestCandidateProcessWaitErrPreservedAfterAlive(t *testing.T) {
 }
 
 func TestSaveDiscoveredProfilePreservesTestedProtocol(t *testing.T) {
+	defer SetConfigDirForTest(t.TempDir())()
 	tempFile := filepath.Join(t.TempDir(), "discovered_profiles_proto.json")
 	cleanup := SetDiscoveredProfilesPathForTest(tempFile)
 	defer cleanup()
@@ -651,7 +653,7 @@ func TestSaveDiscoveredProfilePreservesTestedProtocol(t *testing.T) {
 		Zapret2Args:    []string{"--filter-tcp=443", "--lua-desync=fake"},
 	}
 
-	err := SaveDiscoveredProfile("TLS 1.2 Discovered", cand, "example.com")
+	_, err := SaveDiscoveredProfile("TLS 1.2 Discovered", cand, "example.com")
 	if err != nil {
 		t.Fatalf("SaveDiscoveredProfile failed: %v", err)
 	}

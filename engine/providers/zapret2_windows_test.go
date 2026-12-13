@@ -12,13 +12,18 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"unbound/engine/customlua"
+	"unbound/engine/internal/configdir"
 )
 
 func TestZapret2ProviderInitialization(t *testing.T) {
-	provider := NewZapret2WindowsProvider("test/bin", "test/lua", "test/lists", "", false, false)
+	provider := NewZapret2WindowsProvider("test/bin", "test/lua", "", false)
 
 	if provider == nil {
 		t.Fatal("Provider initialization failed")
@@ -58,7 +63,7 @@ func TestVerifyFileSHA256(t *testing.T) {
 }
 
 func TestProfileRegistration(t *testing.T) {
-	provider := NewZapret2WindowsProvider("", "", "", "", false, false)
+	provider := NewZapret2WindowsProvider("", "", "", false)
 
 	testProfiles := []struct {
 		name string
@@ -96,7 +101,7 @@ func TestProfileRegistration(t *testing.T) {
 }
 
 func TestProfileRegistrationIsIdempotentAndUnknownFails(t *testing.T) {
-	provider := NewZapret2WindowsProvider("", "", "", "", false, false)
+	provider := NewZapret2WindowsProvider("", "", "", false)
 	provider.RegisterProfile("Known", []string{"--filter-tcp=443"})
 	provider.RegisterProfile("Known", []string{"--filter-tcp=80"})
 
@@ -110,18 +115,18 @@ func TestProfileRegistrationIsIdempotentAndUnknownFails(t *testing.T) {
 	if knownCount != 1 {
 		t.Fatalf("duplicate registration produced %d Known entries", knownCount)
 	}
-	if _, err := provider.getProfileArgsLocked("Unknown"); err == nil {
+	if _, err := provider.getProfileArgsLocked("Unknown", ""); err == nil {
 		t.Fatal("unknown profile silently fell back to a different strategy")
 	}
 }
 
 func TestGetProfileArgs(t *testing.T) {
-	provider := NewZapret2WindowsProvider("test/bin", "test/lua", "test/lists", "", true, false)
+	provider := NewZapret2WindowsProvider("test/bin", "test/lua", "", true)
 
 	testArgs := []string{"--filter-tcp=443", "--lua-desync=multisplit:pos=1"}
 	provider.RegisterProfile("Test Profile", testArgs)
 
-	args, err := provider.getProfileArgsLocked("Test Profile")
+	args, err := provider.getProfileArgsLocked("Test Profile", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -162,7 +167,7 @@ func TestGetProfileArgs(t *testing.T) {
 }
 
 func TestStatusTransitions(t *testing.T) {
-	provider := NewZapret2WindowsProvider("", "", "", "", false, false)
+	provider := NewZapret2WindowsProvider("", "", "", false)
 
 	if provider.GetStatus() != StatusStopped {
 		t.Error("Initial status should be Stopped")
@@ -192,7 +197,7 @@ func TestStatusTransitions(t *testing.T) {
 }
 
 func TestSetStoppedClearsEveryOwnedState(t *testing.T) {
-	provider := NewZapret2WindowsProvider("", "", "", "", false, false)
+	provider := NewZapret2WindowsProvider("", "", "", false)
 	provider.status = StatusRunning
 	provider.currentProfile = "Profile A"
 	provider.ownedPID = 1234
@@ -207,7 +212,7 @@ func TestSetStoppedClearsEveryOwnedState(t *testing.T) {
 }
 
 func TestLogManagement(t *testing.T) {
-	provider := NewZapret2WindowsProvider("", "", "", "", false, false)
+	provider := NewZapret2WindowsProvider("", "", "", false)
 
 	initialLogs := provider.GetLogs()
 	if len(initialLogs) == 0 {
@@ -227,7 +232,7 @@ func TestLogManagement(t *testing.T) {
 }
 
 func TestWaitReady(t *testing.T) {
-	provider := NewZapret2WindowsProvider("", "", "", "", false, false)
+	provider := NewZapret2WindowsProvider("", "", "", false)
 
 	go func() {
 		time.Sleep(100 * time.Millisecond)
@@ -243,7 +248,7 @@ func TestWaitReady(t *testing.T) {
 }
 
 func TestWaitReadyTimeout(t *testing.T) {
-	provider := NewZapret2WindowsProvider("", "", "", "", false, false)
+	provider := NewZapret2WindowsProvider("", "", "", false)
 
 	ready := provider.WaitReady(100 * time.Millisecond)
 	if ready {
@@ -254,7 +259,7 @@ func TestWaitReadyTimeout(t *testing.T) {
 }
 
 func TestCheckPrivileges(t *testing.T) {
-	provider := NewZapret2WindowsProvider("", "", "", "", false, false)
+	provider := NewZapret2WindowsProvider("", "", "", false)
 
 	hasPriv, err := provider.CheckPrivileges()
 	if err != nil {
@@ -265,7 +270,7 @@ func TestCheckPrivileges(t *testing.T) {
 }
 
 func TestStatusCallback(t *testing.T) {
-	provider := NewZapret2WindowsProvider("", "", "", "", false, false)
+	provider := NewZapret2WindowsProvider("", "", "", false)
 
 	callbackCalled := false
 	var receivedStatus Status
@@ -292,7 +297,7 @@ func TestStatusCallback(t *testing.T) {
 }
 
 func TestConcurrentAccess(t *testing.T) {
-	provider := NewZapret2WindowsProvider("", "", "", "", false, false)
+	provider := NewZapret2WindowsProvider("", "", "", false)
 
 	done := make(chan bool)
 
@@ -328,7 +333,7 @@ func TestConcurrentAccess(t *testing.T) {
 }
 
 func TestStartWithoutPrivileges(t *testing.T) {
-	provider := NewZapret2WindowsProvider("", "", "", "", false, false)
+	provider := NewZapret2WindowsProvider("", "", "", false)
 
 	ctx := context.Background()
 	err := provider.Start(ctx, "Test Profile")
@@ -395,12 +400,11 @@ func newLifecycleTestProvider(t *testing.T, mode string) *lifecycleTestProvider 
 		t.Fatal(err)
 	}
 	hash := sha256.Sum256(engine)
-	provider := NewZapret2WindowsProvider(binDir, binDir, binDir, hex.EncodeToString(hash[:]), false, false)
+	provider := NewZapret2WindowsProvider(binDir, binDir, hex.EncodeToString(hash[:]), false)
 	fixture := &lifecycleTestProvider{Zapret2WindowsProvider: provider, mode: mode}
 	provider.RegisterProfile("A", nil)
 	provider.RegisterProfile("B", nil)
 	provider.checkPrivileges = func() (bool, error) { return true, nil }
-	provider.syncHostlists = func() error { return nil }
 	provider.versionProbe = func(string) string { return "test engine" }
 	provider.stopTimeout = 2 * time.Second
 	provider.commandFactory = func(_ string, _ ...string) *exec.Cmd {
@@ -411,15 +415,6 @@ func newLifecycleTestProvider(t *testing.T, mode string) *lifecycleTestProvider 
 		cmd := exec.Command(testBinary, "-test.run=^TestZapret2WindowsProviderHelperProcess$")
 		cmd.Env = append(os.Environ(), "UNBOUND_PROVIDER_HELPER=1", "UNBOUND_PROVIDER_HELPER_MODE="+fixture.mode)
 		return cmd
-	}
-	provider.terminateTree = func(pid int) error {
-		provider.mu.Lock()
-		cmd := provider.cmd
-		provider.mu.Unlock()
-		if cmd == nil || cmd.Process == nil || cmd.Process.Pid != pid {
-			return errors.New("test helper PID is no longer owned")
-		}
-		return cmd.Process.Kill()
 	}
 	return fixture
 }
@@ -492,6 +487,73 @@ func TestZapret2WindowsProviderSerialLifecycleStress(t *testing.T) {
 	}
 }
 
+func TestCustomLuaStartKeepsRunningProfileOnInvalidScript(t *testing.T) {
+	defer configdir.SetForTest(t.TempDir())()
+	p := newLifecycleTestProvider(t, "NORMAL")
+	m := NewProviderManager()
+	m.Register(p.Zapret2WindowsProvider)
+	if err := m.Start(t.Context(), p.Name(), "A"); err != nil {
+		t.Fatal(err)
+	}
+	defer m.Stop()
+	before := requireRunningOwnedChild(t, p, "A")
+	path, err := customlua.Path()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("function ("), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if m.Start(t.Context(), p.Name(), customlua.Profile) == nil || p.Start(t.Context(), customlua.Profile) == nil {
+		t.Fatal("accepted invalid Lua")
+	}
+	if requireRunningOwnedChild(t, p, "A") != before {
+		t.Fatal("invalid custom script displaced a live profile")
+	}
+}
+
+func TestCustomLuaStartUsesValidatedSnapshot(t *testing.T) {
+	defer configdir.SetForTest(t.TempDir())()
+	p := newLifecycleTestProvider(t, "NORMAL")
+	defer p.Stop()
+	path, err := customlua.Path()
+	if err != nil {
+		t.Fatal(err)
+	}
+	const source = "function multisplit(ctx, desync) return 1 end"
+	if err := os.WriteFile(path, []byte(source), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var args []string
+	factory := p.commandFactory
+	p.commandFactory = func(exe string, argv ...string) *exec.Cmd {
+		if err := os.WriteFile(path, []byte("function bad("), 0600); err != nil {
+			t.Fatal(err)
+		}
+		args = argv
+		return factory(exe, argv...)
+	}
+	if err := p.Start(t.Context(), customlua.Profile); err != nil {
+		t.Fatal(err)
+	}
+	requireRunningOwnedChild(t, p, customlua.Profile)
+	i := slices.Index(args, "--filter-tcp=443")
+	if i < 2 || !strings.HasSuffix(args[i-2], "/custom_funcs.lua") || !strings.HasPrefix(args[i-1], "--lua-init=@") ||
+		!slices.Contains(args[i:], "--payload=tls_client_hello") || !slices.Contains(args[i:], "--lua-desync=multisplit:pos=1") {
+		t.Fatalf("custom initialization or dispatch out of order: %v", args)
+	}
+	snapshot := filepath.FromSlash(strings.TrimPrefix(args[i-1], "--lua-init=@"))
+	if b, err := os.ReadFile(snapshot); err != nil || string(b) != source || filepath.Dir(snapshot) != p.luaDir {
+		t.Fatalf("did not freeze validated Lua in private runtime: %q, %v", b, err)
+	}
+	if err := p.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(snapshot); !os.IsNotExist(err) {
+		t.Fatalf("snapshot not cleaned up: %v", err)
+	}
+}
+
 func TestZapret2WindowsProviderConcurrentSameProfileStart(t *testing.T) {
 	p := newLifecycleTestProvider(t, "NORMAL")
 	errs := make(chan error, 5)
@@ -513,6 +575,24 @@ func TestZapret2WindowsProviderConcurrentSameProfileStart(t *testing.T) {
 	requireStoppedChild(t, p, pid)
 }
 
+func TestZapret2WindowsProviderStopLeavesOtherInstanceAlive(t *testing.T) {
+	one := newLifecycleTestProvider(t, "NORMAL")
+	other := newLifecycleTestProvider(t, "NORMAL")
+	for _, p := range []*lifecycleTestProvider{one, other} {
+		if err := p.Start(t.Context(), "A"); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = p.Stop() })
+	}
+	otherPID := requireRunningOwnedChild(t, other, "A")
+	if err := one.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	if requireRunningOwnedChild(t, other, "A") != otherPID {
+		t.Fatal("stopping one provider affected the other instance")
+	}
+}
+
 func TestZapret2WindowsProviderDelayedStopOrdersNextStart(t *testing.T) {
 	p := newLifecycleTestProvider(t, "DELAYED_STOP")
 	if err := p.Start(context.Background(), "A"); err != nil {
@@ -522,19 +602,16 @@ func TestZapret2WindowsProviderDelayedStopOrdersNextStart(t *testing.T) {
 	terminateCalled := make(chan struct{})
 	allowTerminate := make(chan struct{})
 	aExited := make(chan time.Time, 1)
-	p.terminateTree = func(pid int) error {
+	p.terminateProcess = func(process *os.Process) error {
 		close(terminateCalled)
 		<-allowTerminate
-		p.Zapret2WindowsProvider.mu.Lock()
-		cmd := p.cmd
-		p.Zapret2WindowsProvider.mu.Unlock()
-		if cmd == nil || cmd.Process == nil || cmd.Process.Pid != pid {
-			return errors.New("test helper PID is no longer owned")
+		if process.Pid != aPID {
+			return errors.New("wrong child selected")
 		}
-		if err := cmd.Process.Kill(); err != nil {
+		if err := process.Kill(); err != nil {
 			return err
 		}
-		for isWindowsPIDAlive(pid) {
+		for isWindowsPIDAlive(aPID) {
 			time.Sleep(5 * time.Millisecond)
 		}
 		aExited <- time.Now()
@@ -562,15 +639,7 @@ func TestZapret2WindowsProviderDelayedStopOrdersNextStart(t *testing.T) {
 	if err := <-startResult; err != nil {
 		t.Fatal(err)
 	}
-	p.terminateTree = func(pid int) error {
-		p.Zapret2WindowsProvider.mu.Lock()
-		cmd := p.cmd
-		p.Zapret2WindowsProvider.mu.Unlock()
-		if cmd == nil || cmd.Process == nil || cmd.Process.Pid != pid {
-			return errors.New("test helper PID is no longer owned")
-		}
-		return cmd.Process.Kill()
-	}
+	p.terminateProcess = (*os.Process).Kill
 	bPID := requireRunningOwnedChild(t, p, "B")
 	_, spawnedAt := p.spawns()
 	if len(spawnedAt) != 2 || !exitAt.Before(spawnedAt[1]) {
@@ -609,7 +678,7 @@ func TestZapret2WindowsProviderStopTimeoutPreventsSecondChild(t *testing.T) {
 		t.Fatal(err)
 	}
 	aPID := requireRunningOwnedChild(t, p, "A")
-	p.terminateTree = func(int) error { return nil }
+	p.terminateProcess = func(*os.Process) error { return nil }
 	if err := p.Stop(); err == nil {
 		t.Fatal("Stop unexpectedly succeeded while the helper remained alive")
 	}
@@ -660,7 +729,7 @@ func TestZapret2WindowsProviderProfileSwitchAbortsOnStopFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	aPID := requireRunningOwnedChild(t, p, "A")
-	p.terminateTree = func(int) error { return errors.New("simulated termination failure") }
+	p.terminateProcess = func(*os.Process) error { return errors.New("simulated termination failure") }
 	if err := p.Start(context.Background(), "B"); err == nil {
 		t.Fatal("profile switch started B despite failure to stop live A")
 	}
@@ -679,7 +748,7 @@ func TestZapret2WindowsProviderProfileSwitchAbortsOnStopFailure(t *testing.T) {
 }
 
 func TestZapret2WindowsProviderHardeningStopTimeoutReadyDrainCallbacksAndLogReopen(t *testing.T) {
-	defaultProvider := NewZapret2WindowsProvider("", "", "", "", false, false)
+	defaultProvider := NewZapret2WindowsProvider("", "", "", false)
 	if defaultProvider.stopTimeout != 4*time.Second {
 		t.Fatalf("default stopTimeout = %s, want 4s", defaultProvider.stopTimeout)
 	}

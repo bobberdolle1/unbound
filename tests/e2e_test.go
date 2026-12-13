@@ -122,11 +122,6 @@ func isolatedConfigEnv(t *testing.T) []string {
 		if err := os.MkdirAll(listsDir, 0755); err != nil {
 			t.Fatalf("create isolated lists directory: %v", err)
 		}
-		for _, source := range engine.DefaultListSources {
-			if err := os.WriteFile(filepath.Join(listsDir, source.Filename), []byte(source.Fallback), 0644); err != nil {
-				t.Fatalf("preseed %s: %v", source.Filename, err)
-			}
-		}
 		for _, entry := range embeddedLists {
 			if entry.IsDir() {
 				continue
@@ -403,7 +398,7 @@ func TestEngine_ConfigDir(t *testing.T) {
 func TestEngine_SettingsRoundTrip(t *testing.T) {
 	// Isolate from the real user config: these tests write settings.json and
 	// historically clobbered the user's actual saved settings.
-	t.Setenv("APPDATA", t.TempDir())
+	defer engine.SetConfigDirForTest(t.TempDir())()
 	// Save settings, read them back, verify.
 	original := &engine.Settings{
 		AutoStart:             false,
@@ -630,7 +625,6 @@ func TestEngine_Logger(t *testing.T) {
 // ──────────────────────────────────────────────────────────────────────────────
 
 func TestEngine_VersionComparison(t *testing.T) {
-	// CheckForUpdates talks to GitHub API - we test the version string handling.
 	v := engine.Version
 	if v == "" {
 		t.Fatal("engine.Version is empty")

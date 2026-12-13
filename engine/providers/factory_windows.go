@@ -2,6 +2,6 @@
 
 package providers
 
-func NewAutoTuneProvider(binDir, luaDir, listDir, engineSHA256 string) BypassProvider {
-	return NewZapret2WindowsProvider(binDir, luaDir, listDir, engineSHA256, true, false)
+func NewAutoTuneProvider(binDir, luaDir, _, engineSHA256 string) BypassProvider {
+	return NewZapret2WindowsProvider(binDir, luaDir, engineSHA256, true)
 }

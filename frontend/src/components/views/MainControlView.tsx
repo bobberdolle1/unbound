@@ -2,7 +2,8 @@ import React from 'react';
 import { cn } from '../../lib/cn';
 import { UINetwork, UIStar, UISpinner, UIZap } from '../icons';
 import { UISelect } from '../UISelect';
-import { PingChart } from '../PingChart';
+import { ServiceHealthIndicator } from '../ServiceHealthIndicator';
+import type { ServiceHealth } from '../../hooks/useServiceHealth';
 
 interface MainControlViewProps {
   statusLedState: 'connected' | 'connecting' | 'error' | 'disconnected';
@@ -16,15 +17,14 @@ interface MainControlViewProps {
   selectedEngine: string;
   handleToggleFavorite: () => void;
   favoriteProfiles: string[];
-  handleAutoTune: () => void;
   openAutoTuneVNext: () => void;
   vNextRunning: boolean;
   isScanning: boolean;
   scanProgress: string;
   autotuneProgress: { percent?: number; progress?: number; msg?: string } | null;
   handleCancelAutoTune: () => void;
-  livePingData: { active: boolean; latency: number; status: string };
-  pingHistory: number[];
+  serviceHealth: ServiceHealth;
+  onOpenDiagnostics: () => void;
   managedState?: {
     state: string;
     active: boolean;
@@ -47,15 +47,14 @@ export const MainControlView: React.FC<MainControlViewProps> = ({
   selectedEngine,
   handleToggleFavorite,
   favoriteProfiles,
-  handleAutoTune,
   openAutoTuneVNext,
   vNextRunning,
   isScanning,
   scanProgress,
   autotuneProgress,
   handleCancelAutoTune,
-  livePingData,
-  pingHistory,
+  serviceHealth,
+  onOpenDiagnostics,
   managedState = { state: 'DIRECT', active: false, needs_revalidation: false },
   revertManaged = () => {},
 }) => {
@@ -102,12 +101,12 @@ export const MainControlView: React.FC<MainControlViewProps> = ({
               : managedActive
               ? 'Управляемая стратегия активна'
               : statusLedState === 'connected'
-              ? 'Обход активен'
+              ? 'Движок запущен'
               : statusLedState === 'connecting'
-              ? 'Инициализация драйвера...'
+              ? 'Подготовка подключения...'
               : statusLedState === 'error'
-              ? 'Ошибка драйвера'
-              : 'Служба остановлена'}
+              ? 'Ошибка движка'
+              : 'Движок остановлен'}
           </span>
         </div>
         <button
@@ -279,22 +278,6 @@ export const MainControlView: React.FC<MainControlViewProps> = ({
         </button>
       </div>
 
-      <div className="rounded-[var(--ui-radius)] border border-dashed border-[var(--ui-border)] p-3 flex items-center justify-between gap-3">
-        <div>
-          <div className="text-xs font-semibold">Совместимость</div>
-          <div className="mt-0.5 text-xs text-[var(--ui-text-muted)]">
-            Legacy AutoTune остаётся доступным для существующих профилей.
-          </div>
-        </div>
-        <button
-          onClick={handleAutoTune}
-          disabled={disableMain || isScanning || vNextRunning}
-          className="btn-ui-secondary shrink-0 text-xs"
-        >
-          Legacy AutoTune
-        </button>
-      </div>
-
       {/* AUTOTUNE PROGRESS CARD */}
       {isScanning && (
         <div className="bg-[var(--ui-surface-elevated)] border border-[var(--ui-border)] rounded-[var(--ui-radius)] p-4 space-y-3">
@@ -327,16 +310,7 @@ export const MainControlView: React.FC<MainControlViewProps> = ({
         </div>
       )}
 
-      {/* PING & NETWORK TELEMETRY */}
-      <div className="bg-[var(--ui-surface-elevated)] border border-[var(--ui-border)] rounded-[var(--ui-radius)] p-4 flex flex-col gap-3">
-        <div className="flex items-center justify-between">
-          <span className="text-xs font-semibold text-[var(--ui-text-muted)]">Задержка соединения (Ping)</span>
-          <span className="text-xs font-mono font-semibold text-[var(--ui-text)]">
-            {livePingData?.latency ? `${livePingData.latency} ms` : '-- ms'}
-          </span>
-        </div>
-        <PingChart history={pingHistory} livePingData={livePingData} />
-      </div>
+      <ServiceHealthIndicator serviceHealth={serviceHealth} onOpenDiagnostics={onOpenDiagnostics} />
     </div>
   );
 };

@@ -155,7 +155,7 @@ func (a *App) quitTray() {
 func (a *App) syncNativeStatusBar() {
 	status := a.manager.GetStatus()
 	currentProfile := a.manager.CurrentProfileName("")
-	pingText := a.getCachedPingText()
+	pingText := a.cachedServiceText()
 	autoTuning := a.isAutoTuneInFlight()
 	managed := a.GetAutoTuneVNextManagedStatus()
 
@@ -261,7 +261,7 @@ func getAppMenu(a *App) *menu.Menu {
 
 	status := a.manager.GetStatus()
 	currentProfile := a.manager.CurrentProfileName("")
-	pingText := a.getCachedPingText()
+	pingText := a.cachedServiceText()
 	autoTuning := a.isAutoTuneInFlight()
 	managed := a.GetAutoTuneVNextManagedStatus()
 	statusLabel, running := formatTrayStatusLabel(status, currentProfile, autoTuning, managed)

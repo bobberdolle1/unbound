@@ -17,7 +17,7 @@ func RunHealthCheck() error {
 		return errors.New("failed to extract assets for health check: " + err.Error())
 	}
 
-	provider := providers.NewZapret2WindowsProvider(assets.BinDir, assets.LuaDir, assets.ListDir, assets.EngineSHA256, false, true)
+	provider := providers.NewZapret2WindowsProvider(assets.BinDir, assets.LuaDir, assets.EngineSHA256, false)
 	catalog := RegisterWindowsProfileCatalog(provider, assets.LuaDir)
 	if len(catalog) == 0 {
 		return errors.New("Windows profile catalog is empty")

@@ -6,16 +6,8 @@ export function AddAutoHostlistDomain(arg1, arg2) {
   return window['go']['main']['App']['AddAutoHostlistDomain'](arg1, arg2);
 }
 
-export function AddDefenderExclusion() {
-  return window['go']['main']['App']['AddDefenderExclusion']();
-}
-
 export function ApplyAutoTuneVNextSelection(arg1) {
   return window['go']['main']['App']['ApplyAutoTuneVNextSelection'](arg1);
-}
-
-export function AutoReconnectMonitor() {
-  return window['go']['main']['App']['AutoReconnectMonitor']();
 }
 
 export function AutoTune() {
@@ -26,8 +18,8 @@ export function AutoTuneVNext(arg1, arg2) {
   return window['go']['main']['App']['AutoTuneVNext'](arg1, arg2);
 }
 
-export function AutoTuneVNextServiceGraph(arg1) {
-  return window['go']['main']['App']['AutoTuneVNextServiceGraph'](arg1);
+export function AutoTuneVNextServiceGraph(arg1, arg2) {
+  return window['go']['main']['App']['AutoTuneVNextServiceGraph'](arg1, arg2);
 }
 
 export function CancelAutoTune() {
@@ -50,10 +42,6 @@ export function CheckConflicts() {
   return window['go']['main']['App']['CheckConflicts']();
 }
 
-export function CheckDiscordRunning() {
-  return window['go']['main']['App']['CheckDiscordRunning']();
-}
-
 export function CheckPrivileges() {
   return window['go']['main']['App']['CheckPrivileges']();
 }
@@ -68,18 +56,6 @@ export function ClearAutoTuneVNextHistory() {
 
 export function ClearDiscordCache(arg1) {
   return window['go']['main']['App']['ClearDiscordCache'](arg1);
-}
-
-export function DisableAutoStart() {
-  return window['go']['main']['App']['DisableAutoStart']();
-}
-
-export function EnableAutoStart() {
-  return window['go']['main']['App']['EnableAutoStart']();
-}
-
-export function EnableTCPTimestamps() {
-  return window['go']['main']['App']['EnableTCPTimestamps']();
 }
 
 export function ExportLogs(arg1) {
@@ -182,28 +158,12 @@ export function HideWindowToTray() {
   return window['go']['main']['App']['HideWindowToTray']();
 }
 
-export function IsAutoStartEnabled() {
-  return window['go']['main']['App']['IsAutoStartEnabled']();
-}
-
-export function IsSecureDNSEnabled() {
-  return window['go']['main']['App']['IsSecureDNSEnabled']();
-}
-
-export function KillConflicts() {
-  return window['go']['main']['App']['KillConflicts']();
-}
-
-export function KillWinws2() {
-  return window['go']['main']['App']['KillWinws2']();
+export function GetDNSStatus() {
+  return window['go']['main']['App']['GetDNSStatus']();
 }
 
 export function LoadCustomScript() {
   return window['go']['main']['App']['LoadCustomScript']();
-}
-
-export function LoadPingHistory() {
-  return window['go']['main']['App']['LoadPingHistory']();
 }
 
 export function OpenCurrentLogFile() {
@@ -242,8 +202,8 @@ export function RevertAutoTuneVNextServiceGraph() {
   return window['go']['main']['App']['RevertAutoTuneVNextServiceGraph']();
 }
 
-export function RollbackEngineUpdate() {
-  return window['go']['main']['App']['RollbackEngineUpdate']();
+export function RecoverDNS() {
+  return window['go']['main']['App']['RecoverDNS']();
 }
 
 export function RunBypassComparison() {
@@ -278,16 +238,8 @@ export function SaveDiscoveredProfile(arg1, arg2, arg3) {
   return window['go']['main']['App']['SaveDiscoveredProfile'](arg1, arg2, arg3);
 }
 
-export function SavePingHistory(arg1, arg2) {
-  return window['go']['main']['App']['SavePingHistory'](arg1, arg2);
-}
-
 export function SaveSettings(arg1) {
   return window['go']['main']['App']['SaveSettings'](arg1);
-}
-
-export function SetSecureDNS(arg1) {
-  return window['go']['main']['App']['SetSecureDNS'](arg1);
 }
 
 export function ShowFromTray() {
@@ -308,10 +260,6 @@ export function StartDoctor(arg1) {
 
 export function StartEngine(arg1, arg2) {
   return window['go']['main']['App']['StartEngine'](arg1, arg2);
-}
-
-export function StopAutoReconnect() {
-  return window['go']['main']['App']['StopAutoReconnect']();
 }
 
 export function StopEngine() {

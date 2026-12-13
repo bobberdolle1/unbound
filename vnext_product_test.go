@@ -73,6 +73,105 @@ func productVNextTestManager(t *testing.T) (*providers.ProviderManager, *product
 	return manager, provider
 }
 
+func TestLegacyBenchmarkRestoresActualStateBeforeReturning(t *testing.T) {
+	defer engine.SetConfigDirForTest(t.TempDir())()
+	defer engine.GetLogger().Close()
+	for _, scenario := range []string{"running", "stopped", "cancelled", "unchanged partial", "restore error"} {
+		t.Run(scenario, func(t *testing.T) {
+			app := NewApp()
+			app.ctx = context.Background()
+			manager, original := productVNextTestManager(t)
+			app.manager = manager
+			if scenario == "stopped" {
+				if err := app.manager.Stop(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			tmp := &productVNextTestProvider{name: "temporary"}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			timestamps := true
+			opts := engine.AutoTuneOptions{
+				Targets:             []engine.Target{{Name: "one", URL: "a"}, {Name: "two", URL: "b"}},
+				TCPTimestampsActive: &timestamps,
+				ProbeTimeout:        time.Second,
+				Probe: func(_ context.Context, target string) (engine.ProbeResult, error) {
+					if target == "a" {
+						if original.CurrentProfile() != "" && scenario != "running" {
+							return engine.ProbeResult{}, errors.New("unavailable with current profile")
+						}
+						switch scenario {
+						case "cancelled":
+							cancel()
+						case "unchanged partial":
+							return engine.ProbeResult{}, errors.New("timeout")
+						case "restore error":
+							app.manager.Register(&rejectRestoreProvider{productVNextTestProvider: &productVNextTestProvider{name: "engine-A"}})
+						}
+					}
+					return engine.ProbeResult{Success: true, CertValid: true}, nil
+				},
+			}
+			result, err := app.runLegacyBenchmark(ctx, tmp, []engine.Profile{{Name: "other"}}, nil, opts)
+			if scenario == "restore error" {
+				if err == nil || !strings.Contains(err.Error(), "restore refused") {
+					t.Fatalf("restore failure hidden: %v", err)
+				}
+				return
+			}
+			if scenario == "cancelled" || scenario == "unchanged partial" {
+				if err == nil || result != nil {
+					t.Fatalf("unexpected winner: %+v", result)
+				}
+			} else if err != nil || !result.NoActionNeeded || len(tmp.starts) != 0 {
+				t.Fatalf("healthy route: result=%+v err=%v", result, err)
+			}
+			if scenario == "running" && original.stops != 0 {
+				t.Fatal("healthy profile was interrupted")
+			}
+			want := "profile-X"
+			if scenario == "stopped" {
+				want = ""
+			}
+			if got := app.manager.ActiveProfileName(); got != want || tmp.CurrentProfile() != "" {
+				t.Fatalf("after benchmark: current=%q temporary=%q", got, tmp.CurrentProfile())
+			}
+		})
+	}
+}
+
+type rejectStopProvider struct{ *productVNextTestProvider }
+
+func (*rejectStopProvider) Stop() error { return errors.New("still running") }
+
+func TestStopEngineDoesNotPublishFalseSuccess(t *testing.T) {
+	defer engine.SetConfigDirForTest(t.TempDir())()
+	defer engine.GetLogger().Close()
+	app := NewApp()
+	app.ctx = t.Context()
+	p := &rejectStopProvider{&productVNextTestProvider{name: "owned"}}
+	app.manager.Register(p)
+	if err := app.manager.Start(app.ctx, p.Name(), "original"); err != nil {
+		t.Fatal(err)
+	}
+	prev := appRuntimeEventsEmit
+	defer func() { appRuntimeEventsEmit = prev }()
+	appRuntimeEventsEmit = func(_ context.Context, event string, data ...interface{}) {
+		if event == "status_changed" && data[0] == "Stopped" {
+			t.Fatal("reported success while provider was still active")
+		}
+	}
+	if err := app.StopEngine(); err == nil || app.GetStatus() != "Running" {
+		t.Fatalf("stop error lost: %v, state %s", err, app.GetStatus())
+	}
+}
+
+type rejectRestoreProvider struct{ *productVNextTestProvider }
+
+func (*rejectRestoreProvider) Start(context.Context, string) error {
+	return errors.New("restore refused")
+}
+
 func TestProductRuntimeProviderRestoresActualManagerProfile(t *testing.T) {
 	manager, provider := productVNextTestManager(t)
 	adapter := newProductRuntimeProvider(manager)
