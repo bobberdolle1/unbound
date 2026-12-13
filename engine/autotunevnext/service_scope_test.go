@@ -39,6 +39,31 @@ func TestResolveServiceScopeCanonicalDeduplicated(t *testing.T) {
 	}
 }
 
+func TestResolveServiceScopeCanonicalizesHostsIPv4(t *testing.T) {
+	ctx := context.Background()
+	target := scopeTarget()
+	target.AddressFamily = observatory.AddressFamilyIPv4
+	native := netip.MustParseAddr("192.0.2.1")
+	mapped := netip.MustParseAddr("::ffff:192.0.2.1")
+	dns, err := ResolveServiceScope(ctx, target, scopeResolverFixture{addresses: []netip.Addr{native}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, addresses := range [][]netip.Addr{{mapped}, {mapped, native}} {
+		scope, err := ResolveServiceScope(ctx, target, scopeResolverFixture{addresses: addresses})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(scope.Edges) != 1 || len(scope.Edges[0].IP) != net.IPv4len || scope.Fingerprint() != dns.Fingerprint() {
+			t.Fatalf("hosts and DNS produced different IPv4 scopes: %+v", scope.Edges)
+		}
+	}
+	target.AddressFamily = observatory.AddressFamilyIPv6
+	if _, err := ResolveServiceScope(ctx, target, scopeResolverFixture{addresses: []netip.Addr{mapped}}); !errors.Is(err, ErrServiceScopeEmpty) {
+		t.Fatalf("IPv4-mapped address entered IPv6 scope: %v", err)
+	}
+}
+
 func TestResolveServiceScopeFailsClosed(t *testing.T) {
 	tooMany := make([]netip.Addr, MaxServiceScopeEdges+1)
 	for i := range tooMany {
@@ -50,8 +75,13 @@ func TestResolveServiceScopeFailsClosed(t *testing.T) {
 	if _, err := ResolveServiceScope(context.Background(), scopeTarget(), scopeResolverFixture{}); !errors.Is(err, ErrServiceScopeEmpty) {
 		t.Fatalf("empty err=%v", err)
 	}
-	if _, err := ResolveServiceScope(context.Background(), scopeTarget(), scopeResolverFixture{addresses: []netip.Addr{netip.IPv4Unspecified()}}); !errors.Is(err, ErrServiceScopeInvalid) {
-		t.Fatalf("invalid err=%v", err)
+	for _, address := range []netip.Addr{
+		{}, netip.IPv4Unspecified(), netip.IPv6Unspecified(),
+		netip.MustParseAddr("::ffff:0.0.0.0"), netip.MustParseAddr("::ffff:192.0.2.1%eth0"),
+	} {
+		if _, err := ResolveServiceScope(context.Background(), scopeTarget(), scopeResolverFixture{addresses: []netip.Addr{address}}); !errors.Is(err, ErrServiceScopeInvalid) {
+			t.Fatalf("invalid address %v: %v", address, err)
+		}
 	}
 }
 
