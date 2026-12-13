@@ -3,15 +3,17 @@
 package providers
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
 )
 
-// linuxFirewall installs and removes the netfilter rules that divert traffic
+// linuxRules installs and removes the netfilter rules that divert traffic
 // into Unbound's NFQUEUE.
 //
 // Two backends exist because distributions differ: most still ship the
@@ -20,24 +22,58 @@ import (
 // implementation assumed iptables was present and, when it was not, failed
 // with a bare "exec: iptables: executable file not found" that gave the user
 // nothing to act on.
-type linuxFirewall interface {
+type linuxRules interface {
 	Name() string
-	Apply(filters []packetFilter) error
-	Flush() error
+	install(filters []packetFilter) error
+	remove() error
 }
 
-func newLinuxFirewall() (linuxFirewall, error) {
+type linuxFirewall struct {
+	linuxRules
+	accounting conntrackAccounting
+}
+
+func newLinuxFirewall() (*linuxFirewall, error) {
 	// nftables is the primary Linux path: one owned inet table describes both
 	// address families atomically. iptables remains a compatibility fallback.
+	f := &linuxFirewall{accounting: newConntrackAccounting()}
 	if _, err := exec.LookPath("nft"); err == nil {
-		return newNftablesFirewall(), nil
+		f.linuxRules = newNftablesFirewall()
+	} else if _, err := exec.LookPath("iptables"); err == nil {
+		f.linuxRules = &iptablesFirewall{}
+	} else {
+		return nil, fmt.Errorf(
+			"не найдены ни nft, ни iptables; установите nftables (предпочтительно) " +
+				"или iptables, чтобы Unbound мог направлять трафик в NFQUEUE")
 	}
-	if _, err := exec.LookPath("iptables"); err == nil {
-		return &iptablesFirewall{}, nil
+	return f, nil
+}
+
+func usesConntrackAccounting(pf packetFilter) bool {
+	return pf.HandshakeOnly && pf.Proto == "tcp"
+}
+
+func (f *linuxFirewall) Apply(filters []packetFilter) error {
+	if slices.ContainsFunc(filters, usesConntrackAccounting) {
+		if err := f.accounting.begin(); err != nil {
+			return err
+		}
 	}
-	return nil, fmt.Errorf(
-		"не найдены ни nft, ни iptables; установите nftables (предпочтительно) " +
-			"или iptables, чтобы Unbound мог направлять трафик в NFQUEUE")
+	err := f.install(filters)
+	// The kernel may enable accounting even if the transaction fails.
+	f.accounting.installed()
+	if err != nil {
+		return errors.Join(err, f.Flush())
+	}
+	return nil
+}
+
+func (f *linuxFirewall) Flush() error {
+	if err := f.remove(); err != nil {
+		f.accounting.close()
+		return err
+	}
+	return f.accounting.restore()
 }
 
 // run executes a firewall command and folds its output into the error, which
@@ -78,7 +114,7 @@ func ruleSpec(pf packetFilter) []string {
 		"-p", pf.Proto,
 		"-m", "multiport", "--dports", pf.Ports,
 	}
-	if pf.HandshakeOnly && pf.Proto == "tcp" {
+	if usesConntrackAccounting(pf) {
 		spec = append(spec,
 			"-m", "connbytes",
 			"--connbytes-dir", "original",
@@ -95,7 +131,7 @@ func ruleSpec(pf packetFilter) []string {
 	return spec
 }
 
-func (f *iptablesFirewall) Apply(filters []packetFilter) error {
+func (f *iptablesFirewall) install(filters []packetFilter) error {
 	// IPv6 is best-effort: plenty of hosts have it disabled, and failing the
 	// whole start because ip6tables is unavailable would be wrong. But when
 	// IPv6 *is* up, skipping it lets traffic bypass the bypass.
@@ -111,10 +147,6 @@ func (f *iptablesFirewall) Apply(filters []packetFilter) error {
 
 		args := append([]string{"-t", "mangle", "-I", "POSTROUTING"}, spec...)
 		if err := run("iptables", args...); err != nil {
-			// Roll back whatever we managed to install; leaving half a
-			// ruleset behind would queue traffic to a process that is never
-			// going to start.
-			_ = f.Flush()
 			return err
 		}
 		f.applied = append(f.applied, appliedRule{cmd: "iptables", spec: spec})
@@ -133,7 +165,7 @@ func (f *iptablesFirewall) Apply(filters []packetFilter) error {
 	return nil
 }
 
-func (f *iptablesFirewall) Flush() error {
+func (f *iptablesFirewall) remove() error {
 	var errs []string
 	// Delete in reverse insertion order so indices stay valid.
 	for i := len(f.applied) - 1; i >= 0; i-- {
@@ -186,7 +218,7 @@ func nftPortSet(ports string) string {
 func nftRule(table, chain string, pf packetFilter) string {
 	rule := fmt.Sprintf("add rule inet %s %s %s dport %s",
 		table, chain, pf.Proto, nftPortSet(pf.Ports))
-	if pf.HandshakeOnly && pf.Proto == "tcp" {
+	if usesConntrackAccounting(pf) {
 		// nft's equivalent of iptables' connbytes: only the first packets of
 		// the original direction, which is all DPI inspects.
 		rule += " ct original packets 1-6"
@@ -195,7 +227,7 @@ func nftRule(table, chain string, pf packetFilter) string {
 	return rule
 }
 
-func (f *nftablesFirewall) Apply(filters []packetFilter) error {
+func (f *nftablesFirewall) install(filters []packetFilter) error {
 	var b strings.Builder
 	// inet covers IPv4 and IPv6 from one owned table, so IPv6 traffic cannot
 	// slip past the bypass.
@@ -209,7 +241,6 @@ func (f *nftablesFirewall) Apply(filters []packetFilter) error {
 	cmd := exec.Command("nft", "-f", "-")
 	cmd.Stdin = strings.NewReader(b.String())
 	if out, err := cmd.CombinedOutput(); err != nil {
-		_ = f.Flush()
 		msg := strings.TrimSpace(string(out))
 		if msg == "" {
 			return fmt.Errorf("nft: %w", err)
@@ -221,7 +252,7 @@ func (f *nftablesFirewall) Apply(filters []packetFilter) error {
 	return nil
 }
 
-func (f *nftablesFirewall) Flush() error {
+func (f *nftablesFirewall) remove() error {
 	if !f.created {
 		return nil
 	}

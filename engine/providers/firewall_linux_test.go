@@ -39,10 +39,27 @@ func requireLiveFirewall(t *testing.T, tool string) {
 	}
 }
 
+// Even an unhooked test chain can enable accounting. Register this cleanup
+// before the rules' cleanup so the final audit sees only other consumers.
+func liveAccounting(t *testing.T) *conntrackAccounting {
+	t.Helper()
+	a := newConntrackAccounting()
+	if err := a.begin(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := a.restore(); err != nil {
+			t.Error(err)
+		}
+	})
+	return &a
+}
+
 // TestLiveIPTablesAcceptsEveryBuiltinRule checks that the kernel accepts, and
 // then cleanly deletes, the exact rule spec each built-in profile generates.
 func TestLiveIPTablesAcceptsEveryBuiltinRule(t *testing.T) {
 	requireLiveFirewall(t, "iptables")
+	defer liveAccounting(t).installed()
 
 	if out, err := exec.Command("iptables", "-t", "mangle", "-N", testChain).CombinedOutput(); err != nil {
 		t.Fatalf("could not create test chain: %s", strings.TrimSpace(string(out)))
@@ -88,14 +105,11 @@ func TestLiveIPTablesAcceptsEveryBuiltinRule(t *testing.T) {
 // nft. The chain deliberately has no hook, so it is never traversed.
 func TestLiveNftAcceptsGeneratedRuleset(t *testing.T) {
 	requireLiveFirewall(t, "nft")
+	defer liveAccounting(t).installed()
 
-	const table = "unbound_ruletest"
-	t.Cleanup(func() {
-		_ = exec.Command("nft", "delete", "table", "inet", table).Run()
-	})
-
+	table := newNftablesFirewall().table
 	var b strings.Builder
-	b.WriteString("add table inet " + table + "\n")
+	b.WriteString("create table inet " + table + "\n")
 	b.WriteString("add chain inet " + table + " test\n")
 	for _, pf := range builtinProfiles["Ultimate Bypass (Multi-Strategy)"].Filters {
 		b.WriteString(nftRule(table, "test", pf) + "\n")
@@ -105,6 +119,11 @@ func TestLiveNftAcceptsGeneratedRuleset(t *testing.T) {
 	cmd.Stdin = strings.NewReader(b.String())
 	out, err := cmd.CombinedOutput()
 	if err == nil {
+		t.Cleanup(func() {
+			if err := run("nft", "delete", "table", "inet", table); err != nil {
+				t.Error(err)
+			}
+		})
 		return
 	}
 
