@@ -355,6 +355,7 @@ function Invoke-ProfileOwnershipSmoke([string]$FilePath, [int]$DurationSeconds) 
 }
 
 $previousAppData = $env:APPDATA
+$runtimeBefore = $null
 $results = [ordered]@{ version=$candidateVersion; mode=$SmokeMode; startedAt=(Get-Date).ToString('o'); candidateDirectory=$CandidateDirectory; candidateCommit=$CandidateCommit; archivePath=$ArchivePath; stages=@(); execution_state='RUNNING'; acceptance_verdict='INVALID' }
 try {
     if ($SmokeMode -in 'Acceptance', 'StatusWindow') {
@@ -405,6 +406,7 @@ function Invoke-LauncherSmoke([string]$LauncherPath) {
         throw "Timed out waiting for a clean data plane after $CleanWaitSeconds seconds."
     }
     $results.cleanNetworkSnapshot = Get-NetworkSnapshot
+    $runtimeBefore = Get-WindowsRuntimeSnapshot
     $results.stages += [pscustomobject]@{ name='CLEAN_WINDOW'; status='PASS'; at=(Get-Date).ToString('o') }
     Save-AcceptanceStatus 'CLEAN WINDOW DETECTED' 'ACCEPTANCE RUNNING — DO NOT ENABLE HAPP'
     Save-Results
@@ -486,22 +488,27 @@ function Invoke-LauncherSmoke([string]$LauncherPath) {
     }
     $results.cleanupSnapshot = Get-NetworkSnapshot
     $cleanupWinws = @($results.cleanupSnapshot.processes | Where-Object { $_.ProcessName -eq 'winws2' }).Count
-    $cleanupStatus = if ($results.ownedChildrenAliveAfterCleanup -eq 0 -and $cleanupWinws -eq 0) { 'PASS' } else { 'FAIL' }
-    $cleanupError = if ($cleanupStatus -eq 'PASS') { $null } else { 'OWNED_PROCESS_OR_WINWS2_REMAINS' }
-    $results.stages += [pscustomobject]@{ name='CLEANUP'; status=$cleanupStatus; error=$cleanupError; at=(Get-Date).ToString('o') }
+    $remaining = $results.ownedChildrenAliveAfterCleanup + $cleanupWinws
+    if ($SmokeMode -eq 'Acceptance') {
+        $cleanup = Get-WindowsCleanupStage $runtimeBefore $remaining
+    } else {
+        $cleanup = [pscustomobject]@{ name='CLEANUP'; status=if ($remaining) {'FAIL'} else {'PASS'}; at=(Get-Date).ToString('o') }
+    }
+    $cleanupStatus = $cleanup.status
+    $results.stages += $cleanup
     if ($results.execution_state -eq 'COMPLETE') {
         $results.acceptance_verdict = Get-AcceptanceVerdict $results.stages
     }
     $failedStage = $results.stages | Where-Object { $_.status -ne 'PASS' } | Select-Object -First 1 -ExpandProperty name
     if (-not $failedStage) { $failedStage = 'HARNESS' }
     $finalHeadline = if ($results.acceptance_verdict -eq 'PASS') { 'ACCEPTANCE PASSED' } else { 'ACCEPTANCE FAILED' }
-    $finalDetail = if ($cleanupStatus -eq 'PASS') { "CLEANUP COMPLETE`nSAFE TO RE-ENABLE HAPP" } else { 'CLEANUP FAILED: inspect remaining processes.' }
+    $finalDetail = if ($cleanupStatus -eq 'PASS') { "CLEANUP COMPLETE`nSAFE TO RE-ENABLE HAPP" } else { 'CLEANUP NOT CONFIRMED: check processes, WinDivert and runtime files.' }
     if ($results.acceptance_verdict -ne 'PASS') { $finalDetail = "Failed stage: $failedStage`n$finalDetail" }
     Save-AcceptanceStatus $finalHeadline $finalDetail $true
     $results.finishedAt = (Get-Date).ToString('o')
     Save-Results
     Write-ProgressLine "ACCEPTANCE $($results.acceptance_verdict). Local bundle: $bundle"
-    Write-Host "ACCEPTANCE $($results.acceptance_verdict)" -ForegroundColor Green
+    Write-Host "ACCEPTANCE $($results.acceptance_verdict)" -ForegroundColor $(if ($results.acceptance_verdict -eq 'PASS') {'Green'} else {'Red'})
     Write-Host 'Acceptance evidence is available in the local bundle.' -ForegroundColor Green
     if ($SimulateNotificationFailure) {
         Show-LocalStatus "ACCEPTANCE $($results.acceptance_verdict)`nEvidence is available in the local bundle." "UNBOUND v$candidateVersion acceptance"

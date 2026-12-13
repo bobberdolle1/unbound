@@ -67,6 +67,7 @@ function Test-CommandStage([string]$Stage, [string]$Name, [string]$Exe, [string[
 }
 
 $previousAppData = $env:APPDATA
+$runtimeBefore = $null
 try {
     Expand-VerifiedWindowsBundle $archive $extract $ExpectedArchiveSHA256
     $results.archive_sha256 = $ExpectedArchiveSHA256
@@ -85,6 +86,7 @@ try {
         Invoke-Diagnostic 'dns' 'Get-DnsClientServerAddress | Select-Object InterfaceAlias,InterfaceIndex,AddressFamily,ServerAddresses'
     )
     $results.diagnostic_snapshot.commands = $diagnostics; $results.diagnostic_snapshot.status = if(@($diagnostics | Where-Object status -eq 'TIMEOUT').Count){'TIMEOUT'}elseif(@($diagnostics | Where-Object status -ne 'PASS').Count){'PARTIAL'}else{'PASS'}; Save-Result
+    $runtimeBefore = Get-WindowsRuntimeSnapshot
     if (-not (Test-CommandStage KERNEL_ACCEPTANCE 'kernel' $exe @('--acceptance-test') 120)) { throw 'Kernel acceptance failed.' }
     foreach ($profile in 'rec','universal') {
         $record = Invoke-BoundedCommand "profile-$profile" $exe @('--cli','--profile',$profile,'--run-duration=20s') 75
@@ -131,7 +133,9 @@ try {
     $env:APPDATA = $previousAppData
     $left = @(Get-Process Unbound,winws2 -ErrorAction SilentlyContinue | Select-Object ProcessName,Id)
     $failedCleanup = @($results.commands | Where-Object { -not $_.cleanup_succeeded })
-    Set-Stage CLEANUP $(if(-not $left.Count -and -not $failedCleanup.Count){'PASS'}else{'FAIL'}) (ConvertTo-Json -InputObject $left -Compress)
+    $cleanup = Get-WindowsCleanupStage $runtimeBefore $left.Count
+    if ($failedCleanup.Count) { $cleanup.status='FAIL'; $cleanup.error='TRACKED_CLEANUP_FAILED' }
+    $results.stages.CLEANUP = $cleanup
     $results.verdict = if ($results.Contains('harness_error') -or @($results.stages.Values | Where-Object { $_.status -ne 'PASS' }).Count) { 'FAIL' } else { 'PASS' }
     $results.finished_at=(Get-Date).ToString('o')
     Save-Result

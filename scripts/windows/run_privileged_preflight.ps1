@@ -130,6 +130,7 @@ $readyTempPath = Join-Path $bundle ".elevated-ready-$PID.tmp"
 Move-Item -Path $readyTempPath -Destination $readyPath -Force
 
 $result = [ordered]@{ candidateCommit=$CandidateCommit; archivePath=$ArchivePath; executableVersion=$candidate.version; startedAt=(Get-Date).ToString('o'); stages=@(); profiles=@() }
+$runtimeBefore = Get-WindowsRuntimeSnapshot
 $kernel = @(Invoke-Captured 'kernel' @('--acceptance-test') 90 | Select-Object -Last 1)[0]
 $result.kernel = $kernel
 $kernel | ConvertTo-Json -Depth 4 | Set-Content -Path (Join-Path $bundle 'kernel.capture.json') -Encoding utf8
@@ -207,6 +208,9 @@ $result.launchers = @(
 $result.finalWinws2AfterLaunchers = @(Get-Process winws2 -ErrorAction SilentlyContinue).Count
 if (@($result.launchers | Where-Object { -not $_.started }).Count -ne 0 -or $result.finalWinws2AfterLaunchers -ne 0) { throw 'LAUNCHER_LIFECYCLE_FAILED' }
 $result.stages += [pscustomobject]@{ name='LAUNCHERS'; status='PASS' }
+$cleanup = Get-WindowsCleanupStage $runtimeBefore @(Get-Process Unbound,winws2 -ErrorAction SilentlyContinue).Count
+$result.stages += $cleanup
+if ($cleanup.status -ne 'PASS') { throw "CLEANUP_FAILED: $($cleanup.error)" }
 $result.finishedAt = (Get-Date).ToString('o')
 $result | ConvertTo-Json -Depth 8 | Set-Content (Join-Path $bundle 'result.json') -Encoding utf8
 Write-Output "PRIVILEGED_PREFLIGHT_PASS bundle=$bundle"

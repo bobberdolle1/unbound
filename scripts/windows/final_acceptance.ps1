@@ -36,6 +36,6 @@ Write-Host "Failed stage: $failed" -ForegroundColor Red
 if ($result -and @($result.stages | Where-Object { $_.name -eq 'CLEANUP' -and $_.status -eq 'PASS' }).Count -eq 1) {
     Write-Host 'CLEANUP COMPLETE' -ForegroundColor Green
 } else {
-    Write-Warning 'Cleanup not confirmed. Inspect remaining processes.'
+    Write-Warning 'Cleanup not confirmed. Inspect processes, WinDivert and runtime files.'
 }
 exit 1

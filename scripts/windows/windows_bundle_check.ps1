@@ -90,6 +90,43 @@ function Assert-WindowsExecutable([string]$Root, $Candidate) {
     Assert-WindowsIdentity $identity $Candidate.version $Candidate.candidate_commit
 }
 
+# WinDivert may be shared. Observe changes; never stop a service or delete a runtime.
+function Get-WindowsRuntimeSnapshot {
+    $ErrorActionPreference = 'Stop'
+    $root = Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'Unbound'
+    $directories = @()
+    if (Test-Path -LiteralPath $root) {
+        $item = Get-Item -LiteralPath $root -Force
+        if (-not $item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw 'Unexpected runtime root.'
+        }
+        $directories = @(Get-ChildItem -LiteralPath $root -Directory -Filter 'runtime-*' -Force | Select-Object -ExpandProperty Name)
+    }
+    $drivers = @(Get-CimInstance Win32_SystemDriver -Filter "Name LIKE 'WinDivert%'" -OperationTimeoutSec 10 |
+        ForEach-Object { "$($_.Name)|$($_.State)|$($_.StartMode)|$($_.PathName)" })
+    return [pscustomobject]@{ drivers=$drivers; directories=$directories }
+}
+
+function Get-WindowsCleanupStage($Before, [int]$ProcessesLeft) {
+    $stage = [pscustomobject]@{
+        name='CLEANUP'; status='FAIL'; error=$null; at=(Get-Date).ToString('o')
+        processesLeft=$ProcessesLeft; driverChanged=$null; newRuntimes=$null
+    }
+    if ($null -eq $Before) { $stage.error='RUNTIME_BASELINE_MISSING'; return $stage }
+    try { $after = Get-WindowsRuntimeSnapshot } catch {
+        $stage.error='RUNTIME_INSPECTION_FAILED'
+        return $stage
+    }
+    $stage.driverChanged = $Before.drivers.Count -ne $after.drivers.Count -or
+        @($after.drivers | Where-Object { $_ -notin $Before.drivers }).Count -gt 0
+    $stage.newRuntimes = @($after.directories | Where-Object { $_ -notin $Before.directories }).Count
+    if ($ProcessesLeft) { $stage.error='PROCESSES_REMAIN' }
+    elseif ($stage.driverChanged) { $stage.error='WINDIVERT_STATE_CHANGED' }
+    elseif ($stage.newRuntimes) { $stage.error='RUNTIME_REMAINS' }
+    else { $stage.status='PASS' }
+    return $stage
+}
+
 # --test reports TLS handshakes, not Doctor. A complete report can contain failures.
 function Get-TlsProbeStage($ExitCode, [bool]$TimedOut, [string]$Stdout) {
     $stage = [pscustomobject]@{

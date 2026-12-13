@@ -2,6 +2,41 @@
 
 . (Join-Path $PSScriptRoot 'windows_bundle_check.ps1')
 
+Describe 'Windows acceptance cleanup evidence' {
+    BeforeEach {
+        $before = [pscustomobject]@{ drivers=@(); directories=@('runtime-old') }
+    }
+
+    It 'rejects a loaded driver and new files even after the engine process exited' {
+        Mock Get-WindowsRuntimeSnapshot { [pscustomobject]@{ drivers=@('WinDivert|Running|Disabled|private.sys'); directories=@('runtime-old','runtime-new') } }
+        $stage = Get-WindowsCleanupStage $before 0
+        $stage.status | Should Be 'FAIL'
+        $stage.driverChanged | Should Be $true
+        $stage.newRuntimes | Should Be 1
+        ($stage | ConvertTo-Json) | Should Not Match 'private.sys'
+    }
+
+    It 'does not attribute unchanged shared drivers or old files to this run' {
+        $before.drivers = @('WinDivert|Running|Manual|shared.sys')
+        Mock Get-WindowsRuntimeSnapshot { [pscustomobject]@{ drivers=@('WinDivert|Running|Manual|shared.sys'); directories=@('runtime-old') } }
+        (Get-WindowsCleanupStage $before 0).status | Should Be 'PASS'
+        (Get-WindowsCleanupStage $before 1).status | Should Be 'FAIL'
+        $before.drivers = @('WinDivert|Stopped|Manual|shared.sys')
+        (Get-WindowsCleanupStage $before 0).error | Should Be 'WINDIVERT_STATE_CHANGED'
+    }
+
+    It 'detects a new leftover directory even if the old one disappeared' {
+        Mock Get-WindowsRuntimeSnapshot { [pscustomobject]@{ drivers=@(); directories=@('runtime-new') } }
+        (Get-WindowsCleanupStage $before 0).error | Should Be 'RUNTIME_REMAINS'
+    }
+
+    It 'cannot certify cleanup without both observations' {
+        Mock Get-WindowsRuntimeSnapshot { throw 'inspection unavailable' }
+        (Get-WindowsCleanupStage $null 0).error | Should Be 'RUNTIME_BASELINE_MISSING'
+        (Get-WindowsCleanupStage $before 0).error | Should Be 'RUNTIME_INSPECTION_FAILED'
+    }
+}
+
 Describe 'privileged preflight AutoTune result contract' {
 
     It 'accepts only the expected no-winner outcome while Happ provides connectivity' {
