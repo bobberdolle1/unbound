@@ -355,12 +355,11 @@ func TestExecuteAcceptanceProbeFailures(t *testing.T) {
 				stopErr: errors.New("cannot release WinDivert handle"),
 			},
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
-		defer cancel()
-		// Probe will fail first on unreachable IP, which is expected
-		err := executeAcceptanceProbe(ctx, runner, cand, "dummy_filter", net.ParseIP("192.0.2.1"))
-		if err == nil {
-			t.Fatal("Expected error, got nil")
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		err := executeAcceptanceProbe(ctx, runner, cand, "dummy_filter", net.ParseIP("127.0.0.1"))
+		if !errors.Is(err, runner.proc.stopErr) || !strings.Contains(err.Error(), "TLS handshake: FAIL") {
+			t.Fatalf("expected both probe and cleanup errors, got %v", err)
 		}
 	})
 }

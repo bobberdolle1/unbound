@@ -2,7 +2,19 @@
 
 package engine
 
-import "syscall"
+import (
+	"os/exec"
+	"path/filepath"
+	"syscall"
+	"time"
+
+	"unbound/engine/providers"
+)
+
+func startLabCommand(cmd *exec.Cmd) (func() error, error) {
+	cmd.Dir = filepath.Dir(cmd.Path)
+	return providers.StartWinDivert(cmd, 2*time.Second)
+}
 
 func GetHiddenSysProcAttr() *syscall.SysProcAttr {
 	return &syscall.SysProcAttr{

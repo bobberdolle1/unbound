@@ -434,6 +434,12 @@ func RunStrategyLabWithRunner(
 		if err != nil {
 			logger.Warnf("Lab", "[LAB] candidate %s failed to start: %v", cand.Name, err)
 			report.TestedCandidates++
+			if errors.Is(err, errCandidateCleanup) {
+				report.CandidateResults = append(report.CandidateResults, CandidateTestResult{
+					Candidate: cand, Status: StatusFail, ExecutionStatus: ExecutionStatusCleanupFailed, Error: err.Error(),
+				})
+				return report, fmt.Errorf("aborting Strategy Lab during startup of %q: %w", cand.Name, err)
+			}
 			report.CandidateResults = append(report.CandidateResults, CandidateTestResult{
 				Candidate:       cand,
 				Status:          StatusFail,
@@ -475,16 +481,18 @@ func RunStrategyLabWithRunner(
 		// 2. Perform protocol-specific probes while candidate process is active
 		res := testCandidateWithProcess(ctx, ce, proc, cand, targetURL, candProto, candBaselineReachable)
 		report.TestedCandidates++
-		report.CandidateResults = append(report.CandidateResults, res)
 
 		// 3. Stop candidate process and release WinDivert handles
 		// Invariant: stop error MUST abort lab immediately to prevent overlapping candidate processes!
 		if stopErr := proc.Stop(); stopErr != nil {
 			logger.Errorf("Lab", "[LAB] candidate %s cleanup failed: %v — aborting discovery to prevent overlapping processes", cand.Name, stopErr)
+			res.Status = StatusFail
 			res.ExecutionStatus = ExecutionStatusCleanupFailed
 			res.Error = fmt.Sprintf("CLEANUP_FAILED: %v", stopErr)
+			report.CandidateResults = append(report.CandidateResults, res)
 			return report, fmt.Errorf("aborting Strategy Lab: candidate %q cleanup failed: %w", cand.Name, stopErr)
 		}
+		report.CandidateResults = append(report.CandidateResults, res)
 
 		if res.Status == StatusPass && res.PassCount >= 2 {
 			logger.Infof("Lab", "[LAB] candidate %s PASSED (%d/%d, avg latency=%v)",
@@ -608,6 +616,9 @@ func RunStrategyLabWithRunner(
 					report.ValidationStatus = ValidationStatusFailed
 					report.ValidationDetails = fmt.Sprintf("Failed to launch winner process for validation: %v", err)
 					report.ServiceVerified = false
+					if errors.Is(err, errCandidateCleanup) {
+						return report, err
+					}
 				}
 				ce.ResetConnectionPool()
 			}

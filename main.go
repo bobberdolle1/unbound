@@ -96,8 +96,17 @@ func main() {
 	}
 
 	if *acceptanceTest {
-		runAcceptanceTest()
-		return
+		code := runAcceptanceTest()
+		if err := engine.CleanupExtractedAssets(); err != nil {
+			fmt.Printf("Runtime cleanup: FAIL (%v)\n", err)
+			if code == 0 {
+				code = 6
+			}
+		}
+		if code == 0 && runtime.GOOS == "windows" {
+			fmt.Println(" ALL CHECKS PASSED: KERNEL_RUNTIME_VERIFIED")
+		}
+		os.Exit(code)
 	}
 
 	if *showVersion {
@@ -230,19 +239,19 @@ func requiresElevationForMode(showVersion, testMode, observeMode, attributeMode,
 	return !(showVersion || testMode || observeMode || attributeMode || listProfiles || cliMode || autoTuneMode || installService || uninstallService || controlMode)
 }
 
-func runAcceptanceTest() {
+func runAcceptanceTest() int {
 	fmt.Printf("=== UNBOUND v%s — Elevated WinDivert Kernel Acceptance ===\n", engine.Version)
 
 	if runtime.GOOS != "windows" {
 		fmt.Printf("[SKIP] WinDivert acceptance test is only applicable on Windows (current: %s)\n", runtime.GOOS)
-		os.Exit(0)
+		return 0
 	}
 
 	// 1. Verify elevation
 	hasPriv, err := checkAdminPrivileges()
 	if err != nil || !hasPriv {
 		fmt.Println("Administrator: FAIL (Elevation required. Run from an elevated prompt)")
-		os.Exit(1)
+		return 1
 	}
 	fmt.Println("Administrator: PASS")
 
@@ -250,12 +259,12 @@ func runAcceptanceTest() {
 	assets, err := engine.ExtractAssets()
 	if err != nil {
 		fmt.Printf("Engine assets integrity: FAIL (Extraction failed: %v)\n", err)
-		os.Exit(2)
+		return 2
 	}
 	winwsPath := filepath.Join(assets.BinDir, "winws2.exe")
 	if _, err := os.Stat(winwsPath); err != nil {
 		fmt.Printf("Engine assets integrity: FAIL (winws2.exe not found at %s: %v)\n", winwsPath, err)
-		os.Exit(2)
+		return 2
 	}
 	fmt.Println("Engine assets integrity: PASS")
 
@@ -264,14 +273,14 @@ func runAcceptanceTest() {
 	testFilter, err := engine.GenerateWinDivertFilterForIPs([]net.IP{targetIP}, []int{443}, "tcp")
 	if err != nil {
 		fmt.Printf("Filter construction: FAIL (%v)\n", err)
-		os.Exit(3)
+		return 3
 	}
 
 	// 4. Launch winws2 with official base scripts and candidate desync args
 	runner, err := engine.NewDefaultCandidateRunner()
 	if err != nil {
 		fmt.Printf("Runner initialization: FAIL (%v)\n", err)
-		os.Exit(3)
+		return 3
 	}
 	cand := engine.StrategyCandidate{
 		ID:          "acceptance_cand",
@@ -284,17 +293,9 @@ func runAcceptanceTest() {
 	defer cancel()
 	if err := executeAcceptanceProbe(ctx, runner, cand, testFilter, targetIP); err != nil {
 		fmt.Printf("\nACCEPTANCE FAILED:\nStage: %s\nRoot cause: %v\n", "WinDivert TLS 1.3 packet desync handshake", err)
-		_ = os.Stdout.Sync()
-		_ = os.Stderr.Sync()
-		os.Exit(5)
+		return 5
 	}
-
-	fmt.Println("\n==================================================")
-	fmt.Println(" ALL CHECKS PASSED: KERNEL_RUNTIME_VERIFIED")
-	fmt.Println("==================================================")
-	_ = os.Stdout.Sync()
-	_ = os.Stderr.Sync()
-	os.Exit(0)
+	return 0
 }
 
 func executeAcceptanceProbe(ctx context.Context, runner engine.CandidateRunner, cand engine.StrategyCandidate, testFilter string, targetIP net.IP) error {
@@ -307,8 +308,7 @@ func executeAcceptanceProbe(ctx context.Context, runner engine.CandidateRunner, 
 
 	// Verify exact CAPTURE_READY state
 	if proc.State() != engine.ProcessStateCaptureReady {
-		_ = proc.Stop()
-		return fmt.Errorf("CAPTURE_READY: FAIL (Unexpected process state %v)", proc.State())
+		return errors.Join(fmt.Errorf("CAPTURE_READY: FAIL (Unexpected process state %v)", proc.State()), proc.Stop())
 	}
 	fmt.Println("CAPTURE_READY: PASS")
 	fmt.Printf("Captured remote IP: %s\n", targetIP.String())
@@ -318,15 +318,13 @@ func executeAcceptanceProbe(ctx context.Context, runner engine.CandidateRunner, 
 	ce.PinHost("cloudflare-dns.com", targetIP)
 	probeRes := ce.ProbeTLSVersion(ctx, "cloudflare-dns.com:443", tls.VersionTLS13)
 	if probeRes.Status != engine.StatusPass {
-		_ = proc.Stop()
-		return fmt.Errorf("TLS handshake: FAIL (%s: %s)", probeRes.Status, probeRes.Error)
+		return errors.Join(fmt.Errorf("TLS handshake: FAIL (%s: %s)", probeRes.Status, probeRes.Error), proc.Stop())
 	}
 	fmt.Println("TLS handshake: PASS")
 
 	// Verify candidate process still alive after TLS handshake
 	if !proc.Alive() {
-		_ = proc.Stop()
-		return fmt.Errorf("Candidate alive after TLS: FAIL (Process died during handshake: %v)", proc.WaitErr())
+		return errors.Join(fmt.Errorf("Candidate alive after TLS: FAIL (Process died during handshake: %v)", proc.WaitErr()), proc.Stop())
 	}
 	fmt.Println("Candidate alive after TLS: PASS")
 
