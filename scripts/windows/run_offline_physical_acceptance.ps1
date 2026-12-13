@@ -71,6 +71,10 @@ function Save-AcceptanceStatus([string]$Headline, [string]$Detail, [bool]$Termin
 function Start-AcceptanceStatusWindow {
     try {
         if ($SimulateNotificationFailure) { throw 'Simulated notification failure.' }
+        if (-not [Environment]::UserInteractive) {
+            Write-ProgressLine 'LOCAL_STATUS_WINDOW_SKIPPED: non-interactive session; use status.json.'
+            return
+        }
         $statusScript = Join-Path $PSScriptRoot 'show_offline_acceptance_status.ps1'
         if (-not (Test-Path $statusScript -PathType Leaf)) { throw "Status window script missing: $statusScript" }
         $script:statusWindowProcess = Start-Process -FilePath powershell.exe -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $statusScript, '-StatusPath', $statusPath, '-EventLogPath', $statusEventLogPath -PassThru
@@ -137,7 +141,9 @@ function Invoke-BoundedDiagnostic([string]$Name, [string]$Command, [int]$Timeout
     $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes("`$ErrorActionPreference = 'Stop'; & { $Command } | ConvertTo-Json -Depth 6 -Compress"))
     $captured = Invoke-Captured "diagnostic-$Name" 'powershell.exe' @('-NoProfile','-NonInteractive','-EncodedCommand',$encoded) $TimeoutSeconds
     $status = if ($captured.timedOut) { 'TIMEOUT' } elseif ($captured.exitCode -eq 0) { 'PASS' } else { 'PARTIAL' }
-    [pscustomobject]@{ name=$Name; status=$status; command=$captured; payload=if($status -eq 'PASS'){Get-Content $captured.stdout -Raw}else{$null} }
+    # In Windows PowerShell 5.1 Get-Content wraps text with PSDrive and
+    # PSProvider. Serializing that graph at report depth can exhaust memory.
+    [pscustomobject]@{ name=$Name; status=$status; command=$captured; payload=if($status -eq 'PASS'){[IO.File]::ReadAllText($captured.stdout)}else{$null} }
 }
 function Get-NetworkSnapshot {
     $diagnostics = @(

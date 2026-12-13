@@ -18,7 +18,7 @@ function Import-HarnessFunctions([string[]]$Names) {
 
 Describe 'offline physical acceptance harness helpers' {
     BeforeAll {
-        Import-HarnessFunctions @('Save-Results', 'Get-ProcessTreeIds', 'Stop-HarnessProcessTree', 'Register-HarnessProcess', 'Invoke-Captured', 'Get-RecommendedStageResult', 'Get-CapturedStageResult')
+        Import-HarnessFunctions @('Save-Results', 'Get-ProcessTreeIds', 'Stop-HarnessProcessTree', 'Register-HarnessProcess', 'Invoke-Captured', 'Invoke-BoundedDiagnostic', 'Get-RecommendedStageResult', 'Get-CapturedStageResult')
     }
 
     BeforeEach {
@@ -38,6 +38,16 @@ Describe 'offline physical acceptance harness helpers' {
         $saved.status | Should Be 'COMPLETE'
         $saved.sequence | Should Be 2
         Test-Path "$resultPath.tmp" | Should Be $false
+    }
+
+    It 'keeps diagnostic output as JSON text without serializing filesystem metadata' {
+        $bundle = $TestDrive
+        $probe = Invoke-BoundedDiagnostic 'sample' '[pscustomobject]@{ reachable = $true }'
+        $probe.status | Should Be 'PASS'
+        # Use a shallow depth so a regression cannot expand the full PSDrive graph.
+        $saved = $probe | ConvertTo-Json -Depth 3 | ConvertFrom-Json
+        ($saved.payload -is [string]) | Should Be $true
+        ($saved.payload | ConvertFrom-Json).reachable | Should Be $true
     }
 
     It 'stops only the tracked process tree' {
