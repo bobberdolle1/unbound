@@ -24,5 +24,6 @@ engine/lua_scripts/* linguist-vendored=false
 *.sh text eol=lf
 packaging/PKGBUILD text eol=lf
 *.command text eol=lf
+*.plist text eol=lf
 *.ps1 text eol=crlf
 *.bat text eol=crlf
