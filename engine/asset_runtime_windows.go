@@ -18,6 +18,19 @@ var systemProgramDataPath = func() (string, error) {
 	return windows.KnownFolderPath(windows.FOLDERID_ProgramData, 0)
 }
 
+// MoveFile refuses existing destinations and works on volumes without hard links.
+func publishNewAsset(staged, destination string) error {
+	from, err := windows.UTF16PtrFromString(staged)
+	if err != nil {
+		return err
+	}
+	to, err := windows.UTF16PtrFromString(destination)
+	if err != nil {
+		return err
+	}
+	return windows.MoveFile(from, to)
+}
+
 func prepareAssetRuntime() (*assetRuntimeWorkspace, error) {
 	if !windows.GetCurrentProcessToken().IsElevated() {
 		// Non-elevated commands cannot load WinDivert. A unique private directory

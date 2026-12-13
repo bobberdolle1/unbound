@@ -12,6 +12,10 @@ import (
 	"syscall"
 )
 
+func publishNewAsset(staged, destination string) error {
+	return os.Link(staged, destination)
+}
+
 func prepareAssetRuntime() (*assetRuntimeWorkspace, error) {
 	baseDir := os.TempDir()
 	cleanupStaleUnixRuntimes(baseDir)

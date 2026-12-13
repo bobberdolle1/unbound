@@ -206,7 +206,10 @@ func copyDefaultUserLists() error {
 			continue
 		}
 		destPath := filepath.Join(userListsDir, entry.Name())
-		if _, err := os.Stat(destPath); err == nil {
+		if info, err := os.Lstat(destPath); err == nil {
+			if !info.Mode().IsRegular() {
+				return fmt.Errorf("persistent list %s must be a regular file", entry.Name())
+			}
 			continue
 		} else if !os.IsNotExist(err) {
 			return fmt.Errorf("inspect persistent list %s: %w", entry.Name(), err)
@@ -215,7 +218,7 @@ func copyDefaultUserLists() error {
 		if err != nil {
 			return err
 		}
-		if err := writeFileAtomicVerified(destPath, data, 0600, sha256Hex(data)); err != nil {
+		if err := publishVerified(destPath, data, 0600, sha256Hex(data), false); err != nil {
 			return fmt.Errorf("create persistent list %s: %w", entry.Name(), err)
 		}
 	}
@@ -223,6 +226,10 @@ func copyDefaultUserLists() error {
 }
 
 func writeFileAtomicVerified(targetPath string, data []byte, mode fs.FileMode, expectedHash string) error {
+	return publishVerified(targetPath, data, mode, expectedHash, true)
+}
+
+func publishVerified(targetPath string, data []byte, mode fs.FileMode, expectedHash string, replace bool) error {
 	if err := os.MkdirAll(filepath.Dir(targetPath), 0700); err != nil {
 		return err
 	}
@@ -255,8 +262,15 @@ func writeFileAtomicVerified(targetPath string, data []byte, mode fs.FileMode, e
 	if actualHash != expectedHash {
 		return fmt.Errorf("staged hash mismatch: got %s, want %s", actualHash, expectedHash)
 	}
-	if err := os.Remove(targetPath); err != nil && !os.IsNotExist(err) {
-		return fmt.Errorf("remove previous asset: %w", err)
+	if !replace {
+		// Publish only if the user (or another instance) hasn't created it since Lstat.
+		err := publishNewAsset(tmpPath, targetPath)
+		if os.IsExist(err) {
+			if info, statErr := os.Lstat(targetPath); statErr == nil && info.Mode().IsRegular() {
+				return nil
+			}
+		}
+		return err
 	}
 	if err := os.Rename(tmpPath, targetPath); err != nil {
 		return fmt.Errorf("activate staged asset: %w", err)
