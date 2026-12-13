@@ -7,24 +7,8 @@ $ErrorActionPreference = 'Stop'
 $root = $PSScriptRoot
 $admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 if (-not $admin) { throw 'Run final_acceptance.cmd as Administrator.' }
-$metadataPath = Join-Path $root 'CANDIDATE.json'
-$manifestPath = Join-Path $root 'BUNDLE_SHA256SUMS.txt'
-$exe = Join-Path $root 'Unbound.exe'
-if (-not (Test-Path $metadataPath) -or -not (Test-Path $manifestPath) -or -not (Test-Path $exe)) { throw 'Candidate identity files are missing.' }
-$candidate = Get-Content $metadataPath -Raw | ConvertFrom-Json
-foreach ($field in 'version','candidate_commit','exe_sha256','identity') {
-    if ($candidate.PSObject.Properties.Name -notcontains $field) { throw "Candidate identity is missing $field." }
-}
-$identity = (& $exe --version --json | Out-String | ConvertFrom-Json)
-if ($identity.version -ne $candidate.version -or $identity.commit -ne $candidate.candidate_commit -or $identity.dirty -ne $false -or $identity.channel -ne 'release' -or $identity.os -ne 'windows') { throw 'Candidate executable release identity mismatch.' }
-if ($candidate.identity.version -ne $identity.version -or $candidate.identity.commit -ne $identity.commit -or $candidate.identity.dirty -ne $false -or $candidate.identity.channel -ne 'release' -or $candidate.identity.os -ne 'windows') { throw 'Candidate manifest release identity mismatch.' }
-if ((Get-FileHash $exe -Algorithm SHA256).Hash.ToLower() -ne $candidate.exe_sha256) { throw 'Candidate executable hash mismatch.' }
-foreach ($line in Get-Content $manifestPath) {
-    if ($line -match '^([0-9a-fA-F]{64})\s\s(.+)$') {
-        $file = Join-Path $root $matches[2]
-        if (-not (Test-Path $file) -or (Get-FileHash $file -Algorithm SHA256).Hash.ToLower() -ne $matches[1].ToLower()) { throw "Manifest mismatch: $($matches[2])" }
-    }
-}
+. (Join-Path $root 'windows_bundle_check.ps1')
+$candidate = Assert-WindowsBundle $root -QA
 $evidenceRoot = Join-Path ([Environment]::GetFolderPath('MyDocuments')) "UnboundAcceptance\final-v$($candidate.version)-$([Guid]::NewGuid().ToString('N'))"
 New-Item -ItemType Directory -Path $evidenceRoot -Force | Out-Null
 $preflightBundle = Join-Path $evidenceRoot 'privileged-preflight'
@@ -45,9 +29,13 @@ if ($exitCode -eq 0) {
     exit 0
 }
 $result = if ($acceptance) { Get-Content (Join-Path $acceptance.FullName 'result.json') -Raw | ConvertFrom-Json } else { $null }
-$failed = if ($result) { @($result.stages | Where-Object { $_.status -ne 'PASS' } | Select-Object -First 1).name } else { 'HARNESS' }
+$failed = if ($result) { $result.stages | Where-Object { $_.status -ne 'PASS' } | Select-Object -First 1 -ExpandProperty name }
+if (-not $failed) { $failed = 'HARNESS' }
 Write-Host 'ACCEPTANCE FAILED' -ForegroundColor Red
 Write-Host "Failed stage: $failed" -ForegroundColor Red
-Write-Host 'CLEANUP COMPLETE' -ForegroundColor Green
-Write-Host 'SAFE TO RE-ENABLE HAPP' -ForegroundColor Green
+if ($result -and @($result.stages | Where-Object { $_.name -eq 'CLEANUP' -and $_.status -eq 'PASS' }).Count -eq 1) {
+    Write-Host 'CLEANUP COMPLETE' -ForegroundColor Green
+} else {
+    Write-Warning 'Cleanup not confirmed. Inspect processes, WinDivert and runtime files.'
+}
 exit 1

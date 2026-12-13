@@ -33,19 +33,17 @@ func EnableAutoStart() error {
 		return fmt.Errorf("failed to resolve absolute path: %w", err)
 	}
 
-	if err := DisableAutoStart(); err != nil {
-		// Ignore error if task doesn't exist
-		logger.Debugf("Startup", "DisableAutoStart returned: %v (ignored)", err)
-	}
-
 	username := os.Getenv("USERNAME")
 	if username == "" {
 		username = os.Getenv("USER")
 	}
 
 	taskCmd := fmt.Sprintf(`"%s"`, exePath)
-	settings, _ := GetSettings()
-	if settings != nil && settings.StartMinimized {
+	settings, err := GetSettings()
+	if err != nil {
+		return err
+	}
+	if settings.StartMinimized {
 		taskCmd = fmt.Sprintf(`"%s" --tray`, exePath)
 	}
 

@@ -1,13 +1,11 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen, fireEvent, renderHook, act } from '@testing-library/react';
+import { render, screen, fireEvent } from '@testing-library/react';
+import { version as packageVersion } from '../../package.json';
 import { PlatformTitlebar } from '../components/shell/PlatformTitlebar';
 import { AppNavigation } from '../components/shell/AppNavigation';
 import { MainControlView } from '../components/views/MainControlView';
-import { ModalHost } from '../components/modals/ModalHost';
-import { ConflictModal } from '../components/modals/ConflictModal';
 import { SettingsView, AppSettings } from '../components/views/SettingsView';
 import { LogJournalDrawer } from '../components/terminal/LogJournalDrawer';
-import { usePingPolling } from '../hooks/usePingPolling';
 import { windowService } from '../services/window';
 
 vi.mock('../services/window', () => ({
@@ -42,12 +40,9 @@ vi.mock('../services/window', () => ({
 
 vi.mock('../services/backend', () => ({
   backendService: {
-    getLivePing: vi.fn().mockResolvedValue({ active: true, latency: 24, status: 'ok' }),
-    savePingHistory: vi.fn().mockResolvedValue(undefined),
-    loadPingHistory: vi.fn().mockResolvedValue([{ lat: 20 }, { lat: 24 }]),
     exportLogs: vi.fn().mockResolvedValue(true),
-    killConflicts: vi.fn().mockResolvedValue(undefined),
     getSystemComponentState: vi.fn().mockResolvedValue({ components: [] }),
+    getDNSStatus: vi.fn().mockResolvedValue('unmanaged'),
   },
 }));
 
@@ -75,7 +70,7 @@ describe('Extracted Components Unit Tests', () => {
 
   describe('PlatformTitlebar', () => {
     it('renders macOS controls and calls hideToTray / minimise / toggleMaximise on click', () => {
-      render(<PlatformTitlebar platform="darwin" appVersion="0.8.0" />);
+      render(<PlatformTitlebar platform="darwin" appVersion="0.8.0" privilegeError="" />);
       expect(screen.getByText('ROOT')).toBeDefined();
 
       fireEvent.click(screen.getByTitle('Закрыть в трей'));
@@ -118,11 +113,11 @@ describe('Extracted Components Unit Tests', () => {
       expect(windowService.hideToTray).not.toHaveBeenCalled();
     });
 
-    it('renders fallback version v0.9.0 and privilege warning badge when privilegeError is set', () => {
+    it('shows the packaged version until the backend reports its version, alongside the privilege warning', () => {
       const { rerender } = render(
         <PlatformTitlebar platform="windows" appVersion="" privilegeError="Требуются права администратора." />
       );
-      expect(screen.getByText('v0.9.0')).toBeDefined();
+      expect(screen.getByText(`v${packageVersion}`)).toBeDefined();
       expect(screen.getByText('NO ADMIN ⚠')).toBeDefined();
       expect(screen.queryByText(/^ADMIN$/)).toBeNull();
 
@@ -138,7 +133,6 @@ describe('Extracted Components Unit Tests', () => {
       render(<AppNavigation activeTab="main" onTabChange={onTabChange} />);
 
       expect(screen.getAllByText('Главная').length).toBeGreaterThan(0);
-      expect(screen.getByText('Профили & LUA')).toBeDefined();
       expect(screen.getByText('Профили')).toBeDefined();
       expect(screen.getByText('Списки обхода')).toBeDefined();
       expect(screen.getByText('Списки')).toBeDefined();
@@ -160,8 +154,9 @@ describe('Extracted Components Unit Tests', () => {
   });
 
   describe('MainControlView', () => {
-    it('renders disconnect state when connected and handles toggle', () => {
+    it('offers diagnostics in TLS details independently of the connection toggle', () => {
       const toggleConnection = vi.fn();
+      const onOpenDiagnostics = vi.fn();
       render(
         <MainControlView
           statusLedState="connected"
@@ -175,17 +170,28 @@ describe('Extracted Components Unit Tests', () => {
           selectedEngine="zapret"
           handleToggleFavorite={vi.fn()}
           favoriteProfiles={[]}
-          handleAutoTune={vi.fn()}
           openAutoTuneVNext={vi.fn()}
           vNextRunning={false}
           isScanning={false}
           scanProgress=""
           autotuneProgress={null}
           handleCancelAutoTune={vi.fn()}
-          livePingData={{ active: true, latency: 15, status: 'ok' }}
-          pingHistory={[15]}
+          serviceHealth={{
+            status: 'ok', checkedAt: 1700000000000, services: { Discord: 15 },
+            serviceStatus: { Discord: 'ok' }, uncertain: false,
+          }}
+          onOpenDiagnostics={onOpenDiagnostics}
         />
       );
+
+      const summary = screen.getByText('Проверки TLS');
+      expect(summary.closest('details')?.open).toBe(false);
+      fireEvent.click(summary);
+      expect(summary.closest('details')?.open).toBe(true);
+      expect(onOpenDiagnostics).not.toHaveBeenCalled();
+      fireEvent.click(screen.getByRole('button', { name: 'Запустить диагностику' }));
+      expect(onOpenDiagnostics).toHaveBeenCalledTimes(1);
+      expect(toggleConnection).not.toHaveBeenCalled();
 
       const btn = screen.getByRole('button', { name: /Отключить/i });
       expect(btn).toBeDefined();
@@ -207,89 +213,19 @@ describe('Extracted Components Unit Tests', () => {
           selectedEngine="zapret"
           handleToggleFavorite={vi.fn()}
           favoriteProfiles={[]}
-          handleAutoTune={vi.fn()}
           openAutoTuneVNext={vi.fn()}
           vNextRunning={false}
           isScanning={false}
           scanProgress=""
           autotuneProgress={null}
           handleCancelAutoTune={vi.fn()}
-          livePingData={{ active: false, latency: 0, status: 'stopped' }}
-          pingHistory={[]}
+          serviceHealth={{ status: 'stopped', checkedAt: 0, services: {}, serviceStatus: {}, uncertain: false }}
+          onOpenDiagnostics={vi.fn()}
         />
       );
 
       expect(screen.getByRole('button', { name: /Подключить/i })).toBeDefined();
       expect(screen.getByText('Автоподбор стратегии')).toBeDefined();
-    });
-  });
-
-  describe('ModalHost & ConflictModal', () => {
-    it('renders ConflictModal when conflictWarning is non-empty', () => {
-      const onKillConflicts = vi.fn();
-      render(
-        <ModalHost
-          conflictWarning={['⚠️ GoodbyeDPI запущен']}
-          onIgnoreConflicts={vi.fn()}
-          onKillConflicts={onKillConflicts}
-          privilegeError=""
-          platform="darwin"
-          onClosePrivilegeModal={vi.fn()}
-          isDiagOpen={false}
-          isDiagRunning={false}
-          diagResults={[]}
-          onCloseDiagnosticsModal={vi.fn()}
-          isLuaOpen={false}
-          onCloseLuaModal={vi.fn()}
-          luaTab="builder"
-          setLuaTab={vi.fn()}
-          luaIsAuto={true}
-          setLuaIsAuto={vi.fn()}
-          luaFakeBlob=""
-          setLuaFakeBlob={vi.fn()}
-          luaPos="1"
-          setLuaPos={vi.fn()}
-          luaFool="none"
-          setLuaFool={vi.fn()}
-          luaTtl={0}
-          setLuaTtl={vi.fn()}
-          luaCode=""
-          setLuaCode={vi.fn()}
-          onSaveLua={vi.fn()}
-        />
-      );
-
-      expect(screen.getByText('Обнаружены конфликты')).toBeDefined();
-      expect(screen.getByText('Завершить все')).toBeDefined();
-    });
-
-    it('clearly separates killable DPI processes from external VPNs requiring manual closing', () => {
-      const onKill = vi.fn();
-      const onIgnore = vi.fn();
-      const { rerender } = render(
-        <ConflictModal
-          conflicts={['⚠️ GoodbyeDPI запущен', '⚠️ Clash Verge запущен', '⚠️ Cloudflare WARP запущен']}
-          onIgnore={onIgnore}
-          onKillConflicts={onKill}
-        />
-      );
-
-      expect(screen.getByText(/могут быть завершены автоматически/i)).toBeDefined();
-      expect(screen.getByText(/Внешние VPN \/ прокси \(требуют ручного закрытия\)/i)).toBeDefined();
-      expect(screen.queryByText('Завершить все')).toBeNull();
-      fireEvent.click(screen.getByText('Завершить DPI-процессы'));
-      expect(onKill).toHaveBeenCalledTimes(1);
-
-      rerender(
-        <ConflictModal
-          conflicts={['⚠️ OpenVPN запущен']}
-          onIgnore={onIgnore}
-          onKillConflicts={onKill}
-        />
-      );
-      expect(screen.getByText('Понятно, закрыть окно')).toBeDefined();
-      fireEvent.click(screen.getByText('Понятно, закрыть окно'));
-      expect(onIgnore).toHaveBeenCalledTimes(1);
     });
   });
 
@@ -340,20 +276,6 @@ describe('Extracted Components Unit Tests', () => {
     });
   });
 
-  describe('usePingPolling Hook', () => {
-    it('loads initial ping history and cleans up interval on unmount', async () => {
-      vi.useFakeTimers();
-      const { unmount } = renderHook(() => usePingPolling('Running'));
-
-      await act(async () => {
-        vi.advanceTimersByTime(6000);
-      });
-
-      unmount();
-      vi.useRealTimers();
-    });
-  });
-
   describe('SettingsView controls & parity', () => {
     it('contains cross-platform startMinimized label and links to autoStart', () => {
       const { container } = render(
@@ -371,7 +293,7 @@ describe('Extracted Components Unit Tests', () => {
           handleUpdateHostlists={vi.fn()}
           isUpdatingHostlists={false}
           handleClearCache={vi.fn()}
-          handleKillWinws2={vi.fn()}
+          handleStopEngine={vi.fn()}
         />
       );
 
@@ -397,7 +319,7 @@ describe('Extracted Components Unit Tests', () => {
           handleUpdateHostlists={vi.fn()}
           isUpdatingHostlists={false}
           handleClearCache={vi.fn()}
-          handleKillWinws2={vi.fn()}
+          handleStopEngine={vi.fn()}
         />
       );
       const checkboxes = container.querySelectorAll('[role="checkbox"]#startMinimized');
@@ -405,7 +327,7 @@ describe('Extracted Components Unit Tests', () => {
       expect(checkboxes[0].getAttribute('aria-disabled')).toBe('true');
     });
 
-    it('exposes toggles for all missing backend settings and system theme option', () => {
+    it('exposes only effective system controls and the system theme', () => {
       const setSettings = vi.fn();
       const setThemeState = vi.fn();
       const { container } = render(
@@ -423,18 +345,16 @@ describe('Extracted Components Unit Tests', () => {
           handleUpdateHostlists={vi.fn()}
           isUpdatingHostlists={false}
           handleClearCache={vi.fn()}
-          handleKillWinws2={vi.fn()}
+          handleStopEngine={vi.fn()}
         />
       );
 
       const ids = [
         'showLogs',
         'autoReconnect',
-        'gameFilter',
         'secureDns',
         'enableTCPTimestamps',
         'discordCacheAutoClean',
-        'autoUpdateEnabled',
       ];
       for (const id of ids) {
         const el = container.querySelector(`[role="checkbox"]#${id}`) as HTMLElement;
@@ -442,6 +362,7 @@ describe('Extracted Components Unit Tests', () => {
         fireEvent.click(el);
       }
       expect(setSettings).toHaveBeenCalledTimes(ids.length);
+      expect(container.querySelector('#gameFilter, #autoUpdateEnabled')).toBeNull();
       expect(screen.getByText('Системный DNS 1.1.1.1')).toBeDefined();
       expect(screen.getByText(/без DoH/i)).toBeDefined();
       expect(screen.getByText('System (Авто)')).toBeDefined();

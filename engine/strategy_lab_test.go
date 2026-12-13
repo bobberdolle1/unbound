@@ -128,6 +128,7 @@ func TestRunStrategyLabBaselineReachableEarlyExit(t *testing.T) {
 }
 
 func TestSaveDiscoveredProfileJSON(t *testing.T) {
+	defer SetConfigDirForTest(t.TempDir())()
 	tempFile := filepath.Join(t.TempDir(), "discovered_profiles.json")
 	cleanup := SetDiscoveredProfilesPathForTest(tempFile)
 	defer cleanup()
@@ -141,7 +142,7 @@ func TestSaveDiscoveredProfileJSON(t *testing.T) {
 		Source:         "test",
 	}
 
-	err := SaveDiscoveredProfile("My Discovered Profile", cand, "example.com")
+	_, err := SaveDiscoveredProfile("My Discovered Profile", cand, "example.com")
 	if err != nil {
 		t.Fatalf("SaveDiscoveredProfile failed: %v", err)
 	}
@@ -639,6 +640,7 @@ func TestCandidateProcessWaitErrPreservedAfterAlive(t *testing.T) {
 }
 
 func TestSaveDiscoveredProfilePreservesTestedProtocol(t *testing.T) {
+	defer SetConfigDirForTest(t.TempDir())()
 	tempFile := filepath.Join(t.TempDir(), "discovered_profiles_proto.json")
 	cleanup := SetDiscoveredProfilesPathForTest(tempFile)
 	defer cleanup()
@@ -651,7 +653,7 @@ func TestSaveDiscoveredProfilePreservesTestedProtocol(t *testing.T) {
 		Zapret2Args:    []string{"--filter-tcp=443", "--lua-desync=fake"},
 	}
 
-	err := SaveDiscoveredProfile("TLS 1.2 Discovered", cand, "example.com")
+	_, err := SaveDiscoveredProfile("TLS 1.2 Discovered", cand, "example.com")
 	if err != nil {
 		t.Fatalf("SaveDiscoveredProfile failed: %v", err)
 	}
@@ -665,6 +667,19 @@ func TestSaveDiscoveredProfilePreservesTestedProtocol(t *testing.T) {
 	}
 	if profs[0].Protocol != "TLS1.2" {
 		t.Errorf("Expected saved profile protocol to be 'TLS1.2', got %q", profs[0].Protocol)
+	}
+}
+
+func TestCandidateProcessExitedWithDriverCleanupFailure(t *testing.T) {
+	done := make(chan struct{})
+	close(done)
+	denied := errors.New("driver still in use")
+	proc := &OSZapretCandidateProcess{done: done, state: ProcessStateCaptureReady, cleanup: func() error { return denied }}
+	for range 2 {
+		err := proc.Stop()
+		if !errors.Is(err, denied) || !errors.Is(err, errCandidateCleanup) || proc.Alive() || proc.State() != ProcessStateStopFailed {
+			t.Fatalf("exit must not conceal driver cleanup failure: %v, state %v", err, proc.State())
+		}
 	}
 }
 
@@ -707,14 +722,32 @@ func (p *failingStopCandidateProcess) Stop() error {
 type abortTrackingCandidateRunner struct {
 	startedCandidates []string
 	failCandidateName string
+	startErr          error
 }
 
 func (r *abortTrackingCandidateRunner) StartCandidate(ctx context.Context, cand StrategyCandidate, rawFilter string) (CandidateProcess, error) {
 	r.startedCandidates = append(r.startedCandidates, cand.Name)
+	if r.startErr != nil {
+		return nil, r.startErr
+	}
 	if cand.Name == r.failCandidateName {
 		return &failingStopCandidateProcess{name: cand.Name}, nil
 	}
 	return &dummyProcess{name: cand.Name, runner: &recordingCandidateRunner{}}, nil
+}
+
+func TestCandidateStartupCleanupFailureAbortsNextCandidate(t *testing.T) {
+	runner := &abortTrackingCandidateRunner{startErr: errors.Join(context.Canceled, errCandidateCleanup)}
+	report, err := RunStrategyLabWithRunner(context.Background(), &mockProviderController{status: providers.StatusStopped}, runner, StrategyLabTargetConfig{
+		TargetHost: "127.0.0.1", Protocol: "HTTP", ForceProbeIfReachable: true,
+		CustomCandidateArgs: []string{"--filter-tcp=80", "--lua-desync=fake"},
+	}, nil)
+	if !errors.Is(err, errCandidateCleanup) || len(runner.startedCandidates) != 1 {
+		t.Fatalf("cleanup error during startup must abort the run: %v, attempts %v", err, runner.startedCandidates)
+	}
+	if report == nil || len(report.CandidateResults) != 1 || report.CandidateResults[0].ExecutionStatus != ExecutionStatusCleanupFailed {
+		t.Fatalf("expected a cleanup failure in the report: %+v", report)
+	}
 }
 
 func TestCandidateCleanupFailureAbortsNextCandidate(t *testing.T) {
@@ -749,6 +782,9 @@ func TestCandidateCleanupFailureAbortsNextCandidate(t *testing.T) {
 	}
 	if report == nil {
 		t.Fatal("Expected non-nil report even on abort")
+	}
+	if len(report.CandidateResults) != 1 || report.CandidateResults[0].ExecutionStatus != ExecutionStatusCleanupFailed || report.CandidateResults[0].Status != StatusFail {
+		t.Fatalf("cleanup failure missing from report: %+v", report.CandidateResults)
 	}
 }
 

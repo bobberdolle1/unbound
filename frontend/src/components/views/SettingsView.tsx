@@ -27,6 +27,9 @@ export interface AppSettings {
 }
 
 interface SettingsViewProps {
+  platform?: string;
+  settingsBusy?: boolean;
+  settingsError?: string;
   settings: AppSettings;
   setSettings: React.Dispatch<React.SetStateAction<AppSettings>>;
   theme: string;
@@ -40,7 +43,7 @@ interface SettingsViewProps {
   handleUpdateHostlists: () => void;
   isUpdatingHostlists: boolean;
   handleClearCache: () => void;
-  handleKillWinws2: () => void;
+  handleStopEngine: () => void;
 }
 
 const THEME_LABELS: Record<string, string> = {
@@ -58,6 +61,9 @@ const LABEL_TO_THEME: Record<string, string> = {
 };
 
 export const SettingsView: React.FC<SettingsViewProps> = ({
+  platform,
+  settingsBusy = false,
+  settingsError,
   settings,
   setSettings,
   theme,
@@ -71,38 +77,40 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   handleUpdateHostlists,
   isUpdatingHostlists,
   handleClearCache,
-  handleKillWinws2,
+  handleStopEngine,
 }) => {
-  const [componentStates, setComponentStates] = React.useState<engine.ComponentLocalState[]>([
-    new engine.ComponentLocalState({
-      component: 'app',
-      name: 'Приложение UNBOUND',
-      currentVersion: '...',
-      status: 'installed',
-      statusLabel: 'Установлено',
-    }),
-    new engine.ComponentLocalState({
-      component: 'engine',
-      name: 'Движок Zapret 2',
-      currentVersion: '...',
-      status: 'installed',
-      statusLabel: 'Установлено',
-    }),
-    new engine.ComponentLocalState({
-      component: 'strategies',
-      name: 'Каталог стратегий',
-      currentVersion: '...',
-      status: 'installed',
-      statusLabel: 'Установлено',
-    }),
-    new engine.ComponentLocalState({
-      component: 'hostlists',
-      name: 'Списки обхода',
-      currentVersion: '...',
-      status: 'synced',
-      statusLabel: 'Синхронизировано',
-    }),
-  ]);
+  const [componentStates, setComponentStates] = React.useState<engine.ComponentLocalState[]>([]);
+  const [localError, setLocalError] = React.useState(false);
+  const [dnsStatus, setDNSStatus] = React.useState('');
+  const [dnsError, setDNSError] = React.useState('');
+  const [recovering, setRecovering] = React.useState(false);
+
+  React.useEffect(() => {
+    if (settingsBusy || recovering) return;
+    let active = true;
+    setDNSStatus('');
+    backendService.getDNSStatus()
+      .then((status) => {
+        if (!active) return;
+        setDNSStatus(status);
+        if (status === 'unmanaged') setDNSError('');
+      })
+      .catch((error) => { if (active) setDNSError(String(error)); });
+    return () => { active = false; };
+  }, [settingsBusy, settings.secureDns, recovering]);
+
+  const recover = async () => {
+    setRecovering(true);
+    setDNSError('');
+    try {
+      await backendService.recoverDNS();
+    } catch (error) {
+      setDNSError(String(error));
+    } finally {
+      setRecovering(false);
+    }
+  };
+  const needsRecovery = !settings.secureDns && (dnsStatus === 'managed' || dnsStatus === 'pending');
   const [onlineUpdates, setOnlineUpdates] = React.useState<Record<string, engine.ComponentUpdateStatus> | null>(null);
   const [isCheckingUpdates, setIsCheckingUpdates] = React.useState(false);
   const [checkError, setCheckError] = React.useState<string | null>(null);
@@ -113,13 +121,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       backendService
         .getSystemComponentState()
         .then((state) => {
-          if (active && state && Array.isArray(state.components) && state.components.length > 0) {
-            setComponentStates(state.components);
-          }
+          if (!active) return;
+          if (state?.components?.length) setComponentStates(state.components);
+          else setLocalError(true);
         })
-        .catch((err) => {
-          console.error('Failed to get local component versions:', err);
-        });
+        .catch(() => { if (active) setLocalError(true); });
     }
     return () => {
       active = false;
@@ -129,14 +135,17 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const handleCheckUpdates = async () => {
     setIsCheckingUpdates(true);
     setCheckError(null);
+    setOnlineUpdates(null);
     try {
       const res = await backendService.checkAllUpdates();
-      if (res && Array.isArray(res.components)) {
+      if (res?.components?.length) {
         const updateMap: Record<string, engine.ComponentUpdateStatus> = {};
         res.components.forEach((c) => {
           updateMap[c.component] = c;
         });
         setOnlineUpdates(updateMap);
+      } else {
+        setCheckError('Сведения о версиях не получены');
       }
     } catch (err) {
       console.error('Failed to check updates:', err);
@@ -150,38 +159,42 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     <div className="flex-1 flex flex-col gap-4">
       <div className="bg-[var(--ui-surface-elevated)] border border-[var(--ui-border)] rounded-[var(--ui-radius)] p-4 space-y-4">
         <h3 className="text-sm font-semibold text-[var(--ui-text)]">Параметры системы</h3>
+        {settingsError && <p role="alert" className="sticky top-0 z-10 rounded-xl border border-[var(--ui-border-strong)] bg-[var(--ui-panel)] p-3 break-words text-xs text-[var(--ui-text)]">{settingsError}</p>}
 
         <UICheckbox
           id="autoStart"
+          disabled={settingsBusy}
           label="Автозапуск"
           desc="Запускать UNBOUND при входе в систему"
           checked={settings.autoStart}
           onChange={() => setSettings({ ...settings, autoStart: !settings.autoStart })}
         />
 
-        <div className={`pl-6 -mt-1 transition-opacity ${settings.autoStart ? '' : 'opacity-40 pointer-events-none'}`}>
+        <div className="pl-6 -mt-1">
           <UICheckbox
             id="startMinimized"
             label="Тихий старт"
             desc="При автозапуске системы запускать UNBOUND свёрнутым в фоновом режиме"
             checked={settings.startMinimized}
             onChange={() => setSettings({ ...settings, startMinimized: !settings.startMinimized })}
-            disabled={!settings.autoStart}
+            disabled={settingsBusy || !settings.autoStart}
           />
         </div>
 
         <UICheckbox
           id="autoStartProfile"
+          disabled={settingsBusy}
           label="Автовключение профиля"
           desc="При запуске UNBOUND автоматически включать выбранный профиль"
           checked={settings.autoStartProfile}
           onChange={() => setSettings({ ...settings, autoStartProfile: !settings.autoStartProfile })}
         />
 
-        <div className={`flex flex-col gap-1.5 ${settings.autoStartProfile ? '' : 'opacity-50 pointer-events-none'}`}>
+        <div className="flex flex-col gap-1.5">
           <span className="text-xs font-semibold text-[var(--ui-text-muted)]">Профиль для автовключения</span>
           <UISelect
             value={settings.startupProfileMode}
+            disabled={settingsBusy || !settings.autoStartProfile}
             options={['Последний использованный', 'Автоподбор', ...startupProfiles]}
             onChange={(val: string) => setSettings({ ...settings, startupProfileMode: val })}
             up={false}
@@ -194,6 +207,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
           <UICheckbox
             id="showLogs"
+            disabled={settingsBusy}
             label="Показывать системный журнал"
             desc="Отображать нижнюю панель логов L3/L4 (горячая клавиша Ctrl+J)"
             checked={settings.showLogs}
@@ -202,50 +216,52 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
           <UICheckbox
             id="autoReconnect"
-            label="Автопереподключение профиля"
-            desc="Автоматически переключать рабочий профиль при потере доступа к целевым сервисам"
+            disabled={settingsBusy}
+            label="Перезапуск движка при сбое"
+            desc="Одна попытка запустить тот же готовый профиль после неожиданной остановки. Сетевые ошибки не меняют профиль."
             checked={settings.autoReconnect}
             onChange={() => setSettings({ ...settings, autoReconnect: !settings.autoReconnect })}
           />
 
           <UICheckbox
-            id="gameFilter"
-            label="Игровой фильтр (UDP)"
-            desc="Расширять перехват UDP-трафика для игровых и голосовых портов"
-            checked={settings.gameFilter}
-            onChange={() => setSettings({ ...settings, gameFilter: !settings.gameFilter })}
-          />
-
-          <UICheckbox
             id="secureDns"
+            disabled={settingsBusy || recovering || needsRecovery}
             label="Системный DNS 1.1.1.1"
-            desc="Использовать системный DNS 1.1.1.1 / 1.0.0.1 на активном адаптере (обычный UDP/TCP 53, без DoH)"
+            desc="1.1.1.1 и 1.0.0.1 на активных физических адаптерах, без DoH. Изменение может сохраняться после выхода. При отключении восстанавливаются только неизменённые настройки UNBOUND."
             checked={settings.secureDns}
             onChange={() => setSettings({ ...settings, secureDns: !settings.secureDns })}
           />
 
-          <UICheckbox
+          {dnsError && <p role="alert" className="break-words text-xs text-[var(--ui-text)]">{dnsError}</p>}
+          {settings.secureDns && dnsStatus && (
+            <p role="status" className="text-xs text-[var(--ui-text-muted)]">
+              {dnsStatus === 'managed' ? 'Проверено: DNS задан на изменённых адаптерах.' :
+                dnsStatus === 'pending' ? 'Адаптер недоступен или DNS изменён. Подключите адаптер и выключите опцию для восстановления.' :
+                'Нет записи об изменениях. Отключение опции не сбросит чужой DNS.'}
+            </p>
+          )}
+          {needsRecovery && (
+            <button type="button" className="btn-ui-secondary text-xs" disabled={recovering || settingsBusy} onClick={recover}>
+              Восстановить прежний DNS
+            </button>
+          )}
+
+          {platform !== 'darwin' && <UICheckbox
             id="enableTCPTimestamps"
-            label="TCP Timestamps (RFC 1323)"
-            desc="Включать временные метки TCP в ОС для стратегий с модификацией заголовков"
+            disabled={settingsBusy}
+            label="Временные метки TCP"
+            desc="Включать в ОС сейчас и при запуске UNBOUND. Снятие флажка не отключает метки в ОС."
             checked={settings.enableTCPTimestamps}
             onChange={() => setSettings({ ...settings, enableTCPTimestamps: !settings.enableTCPTimestamps })}
-          />
+          />}
 
           <UICheckbox
             id="discordCacheAutoClean"
             label="Автоочистка кэша Discord"
-            desc="Автоматически очищать сетевой кэш Discord при смене профиля обхода"
+            disabled={settingsBusy}
+            desc="Очищать при запуске UNBOUND, только если Discord закрыт"
             checked={settings.discordCacheAutoClean}
             onChange={() => setSettings({ ...settings, discordCacheAutoClean: !settings.discordCacheAutoClean })}
-          />
-
-          <UICheckbox
-            id="autoUpdateEnabled"
-            label="Автопроверка обновлений"
-            desc="Проверять актуальность компонентов и списков обхода в фоновом режиме"
-            checked={settings.autoUpdateEnabled}
-            onChange={() => setSettings({ ...settings, autoUpdateEnabled: !settings.autoUpdateEnabled })}
           />
         </div>
 
@@ -268,43 +284,45 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             <span className="text-xs font-semibold text-[var(--ui-text-muted)] uppercase">Обновление компонентов</span>
             <button
               onClick={handleCheckUpdates}
-              disabled={isCheckingUpdates}
-              className="text-[11px] text-emerald-400 hover:underline disabled:opacity-50"
+              disabled={isCheckingUpdates || componentStates.length === 0}
+              className="text-xs text-[var(--ui-text)] underline disabled:opacity-50"
             >
               {isCheckingUpdates ? 'Проверка...' : 'Проверить обновления'}
             </button>
           </div>
 
-          <div className="grid grid-cols-2 gap-2 text-xs">
+          <p className="text-xs text-[var(--ui-text-muted)]">Только проверка версий. Движок и стратегии обновляются вместе с UNBOUND.</p>
+          {localError && <p role="alert" className="text-xs">Не удалось получить локальные версии.</p>}
+          {checkError && <p role="alert" className="text-xs">{checkError}</p>}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
             {componentStates.map((comp) => {
               const online = onlineUpdates ? onlineUpdates[comp.component] : null;
               let statusText = `● ${comp.statusLabel}`;
               let statusClass = 'text-[var(--ui-text-muted)]';
 
-              if (isCheckingUpdates) {
-                statusText = 'Проверка...';
-                statusClass = 'text-blue-400 animate-pulse';
-              } else if (checkError) {
-                statusText = '! Не проверено';
-                statusClass = 'text-amber-400';
+              const remote = comp.component === 'app' || (comp.component === 'engine' && platform !== 'darwin');
+              if (!remote || online?.status === 'local_only') {
+                statusText = 'Локальные данные';
+              } else if (isCheckingUpdates) {
+                statusText = 'Проверка…';
+              } else if (checkError || (onlineUpdates && !online)) {
+                statusText = 'Не проверено';
               } else if (online) {
-                if (online.updateAvailable) {
-                  statusText = `● Доступно ${online.latestVersion}`;
-                  statusClass = 'text-emerald-400 font-semibold';
-                } else if (online.status === 'check_failed') {
-                  statusText = '! Ошибка проверки';
-                  statusClass = 'text-amber-400';
+                if (online.status === 'update_available' && online.latestVersion) {
+                  statusText = `Доступно ${online.latestVersion}`;
+                  statusClass = 'text-[var(--ui-text)] font-semibold';
+                } else if (online.status === 'up_to_date') {
+                  statusText = 'Актуально';
                 } else {
-                  statusText = '● Актуально';
-                  statusClass = 'text-emerald-400';
+                  statusText = 'Ошибка проверки';
                 }
               }
 
               return (
                 <div key={comp.component} className="p-2.5 rounded-xl bg-[var(--ui-surface-elevated)] border border-[var(--ui-border)]">
-                  <div className="text-[10px] text-[var(--ui-text-muted)] uppercase font-mono">{comp.name}</div>
+                  <div className="text-xs text-[var(--ui-text-muted)]">{comp.name}</div>
                   <div className="font-semibold text-[var(--ui-text)] mt-0.5">{comp.currentVersion}</div>
-                  <div className={cn('text-[10px] font-mono mt-0.5', statusClass)}>
+                  <div className={cn('text-xs mt-0.5', statusClass)}>
                     {statusText}
                   </div>
                 </div>
@@ -316,6 +334,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         {/* System Actions */}
         <div className="space-y-2 pt-3 border-t border-[var(--ui-border)]">
           <span className="text-xs font-semibold text-[var(--ui-text-muted)] uppercase">Системные действия</span>
+          <p className="text-xs text-[var(--ui-text-muted)]">Отчёт включает последнюю завершённую диагностику, без новых запросов и журнала. Перед отправкой проверьте содержимое файла.</p>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
             <button onClick={handleRunDiagnostics} className="btn-ui-secondary text-xs">
@@ -335,7 +354,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
             <button onClick={handleUpdateHostlists} disabled={isUpdatingHostlists} className="btn-ui-secondary text-xs">
               <UIGear className="w-3.5 h-3.5" />
-              <span>Обновить списки</span>
+              <span>{isUpdatingHostlists ? 'Обновление…' : 'Дополнить списки из релиза'}</span>
             </button>
 
             <button onClick={handleClearCache} className="btn-ui-secondary text-xs">
@@ -343,7 +362,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               <span>Кэш Discord</span>
             </button>
 
-            <button onClick={handleKillWinws2} className="btn-ui-secondary text-xs">
+            <button onClick={handleStopEngine} className="btn-ui-secondary text-xs">
               <UIX className="w-3.5 h-3.5" />
               <span>Остановить движок</span>
             </button>

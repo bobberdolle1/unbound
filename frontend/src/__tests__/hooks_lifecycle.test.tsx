@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { renderHook, act } from '@testing-library/react';
 import { useEngineEvents } from '../hooks/useEngineEvents';
-import { usePingPolling } from '../hooks/usePingPolling';
+import { useServiceHealth } from '../hooks/useServiceHealth';
 import { useLogJournal } from '../hooks/useLogJournal';
 import { eventBus } from '../services/window';
 import { backendService } from '../services/backend';
@@ -89,9 +89,7 @@ vi.mock('../services/window', () => {
 
 vi.mock('../services/backend', () => ({
   backendService: {
-    getLivePing: vi.fn().mockResolvedValue({ active: true, latency: 30, status: 'ok' }),
-    savePingHistory: vi.fn().mockResolvedValue(undefined),
-    loadPingHistory: vi.fn().mockResolvedValue([{ lat: 15 }, { lat: 30 }]),
+    getLivePing: vi.fn(),
     getLogs: vi.fn().mockResolvedValue(['log line 1', 'log line 2']),
     exportLogs: vi.fn().mockResolvedValue(true),
     getProfiles: vi.fn().mockResolvedValue(['preset_1']),
@@ -165,52 +163,185 @@ describe('Hooks Lifecycle & Error Handling Tests', () => {
     });
   });
 
-  describe('usePingPolling Interval & Lifecycle', () => {
-    it('preserves loaded pingHistory when engine starts Stopped and polls only when Running', async () => {
-      const { result, rerender, unmount } = renderHook(({ status }) => usePingPolling(status), {
-        initialProps: { status: 'Stopped' },
-      });
-
-      // Flush loadPingHistory microtask while Stopped
-      await act(async () => {
-        await Promise.resolve();
-      });
-      expect(result.current.pingHistory).toEqual([15, 30]);
-
-      // No live ping interval when Stopped
-      act(() => {
-        vi.advanceTimersByTime(10000);
-      });
-      expect(backendService.getLivePing).not.toHaveBeenCalled();
-      expect(result.current.pingHistory).toEqual([15, 30]);
-
-      // Change status to Running
-      rerender({ status: 'Running' });
-
-      await act(async () => {
-        vi.advanceTimersByTime(5000);
-      });
-      expect(backendService.getLivePing).toHaveBeenCalledTimes(2);
-
-      // Unmount hook -> interval cleared
-      unmount();
-      await act(async () => {
-        vi.advanceTimersByTime(10000);
-      });
-      expect(backendService.getLivePing).toHaveBeenCalledTimes(2);
+  describe('useServiceHealth', () => {
+    const probe = vi.mocked(backendService.getLivePing);
+    const healthy = () => ({
+      active: true,
+      status: 'ok',
+      checkedAt: Date.now(),
+      services: { Discord: 24 },
+      serviceStatus: { Discord: 'ok' },
+      uncertain: false,
     });
 
-    it('handles backend error gracefully without crashing', async () => {
-      vi.mocked(backendService.getLivePing).mockRejectedValueOnce(new Error('Network error'));
+    function delayedProbe(delay: number) {
+      const reading = healthy();
+      return new Promise<typeof reading>((resolve) => setTimeout(() => resolve(reading), delay));
+    }
 
-      const { result } = renderHook(() => usePingPolling('Running'));
-
+    async function advance(ms: number) {
       await act(async () => {
-        vi.advanceTimersByTime(5000);
+        await vi.advanceTimersByTimeAsync(ms);
       });
+    }
 
-      expect(result.current.livePingData.status).toBe('error');
-      expect(result.current.livePingData.active).toBe(false);
+    beforeEach(() => {
+      probe.mockReset().mockImplementation(async () => healthy());
+    });
+
+    it('checks immediately when running and replaces results every 15s without inventing failed latencies', async () => {
+      probe.mockImplementationOnce(async () => ({
+        ...healthy(),
+        status: 'partial',
+        serviceStatus: { Discord: 'ok', YouTube: 'TLS_FAILURE' },
+        uncertain: true,
+      }));
+      const { result, unmount } = renderHook(() => useServiceHealth('Running', false, false, 'A'));
+      expect(result.current.status).toBe('pending');
+      await advance(0);
+      expect(result.current).toMatchObject({
+        status: 'partial',
+        serviceStatus: { Discord: 'ok', YouTube: 'TLS_FAILURE' },
+        uncertain: true,
+      });
+      expect(result.current.services).toEqual({ Discord: 24 });
+      const firstCheck = result.current.checkedAt;
+      await advance(14_999);
+      expect(probe).toHaveBeenCalledTimes(1);
+      await advance(1);
+      expect(result.current).toMatchObject({ status: 'ok', checkedAt: firstCheck + 15_000, uncertain: false });
+      expect(result.current.serviceStatus).toEqual({ Discord: 'ok' });
+      unmount();
+      await advance(45_000);
+      expect(probe).toHaveBeenCalledTimes(2);
+    });
+
+    it('expires a managed measurement at its actual age even if the refresh hangs, without overlapping polls', async () => {
+      const checkedAt = Date.now() - 3_000;
+      probe.mockResolvedValueOnce({ ...healthy(), checkedAt }).mockImplementationOnce(() => delayedProbe(90_000));
+      const { result, unmount } = renderHook(() => useServiceHealth('Stopped', true, false, 'managed'));
+      await advance(0);
+      expect(result.current.status).toBe('ok');
+      await advance(36_999);
+      expect(result.current.status).toBe('ok');
+      await advance(1);
+      expect(result.current).toMatchObject({ status: 'stale', checkedAt });
+      expect(result.current.services).toEqual({});
+      await advance(30_000);
+      expect(probe).toHaveBeenCalledTimes(2);
+      unmount();
+    });
+
+    it('expires a hung initial check and does not present an already expired reply as fresh', async () => {
+      probe.mockImplementationOnce(() => delayedProbe(41_000));
+      const { result, unmount } = renderHook(() => useServiceHealth('Running', false, false, 'A'));
+      await advance(40_000);
+      expect(result.current.status).toBe('stale');
+      expect(result.current.checkedAt).toBe(0);
+      await advance(1_000);
+      expect(result.current.status).toBe('stale');
+      expect(result.current.services).toEqual({});
+      await advance(4_000);
+      expect(result.current.status).toBe('ok');
+      unmount();
+    });
+
+    it('clears results and suspends checks while stopped or paused, including managed mode', async () => {
+      const { result, rerender, unmount } = renderHook(
+        ({ status, managed, paused }) => useServiceHealth(status, managed, paused, 'A'),
+        { initialProps: { status: 'Stopped', managed: false, paused: false } }
+      );
+      await advance(45_000);
+      expect(result.current.status).toBe('stopped');
+      expect(probe).not.toHaveBeenCalled();
+      rerender({ status: 'Running', managed: false, paused: false });
+      await advance(0);
+      expect(result.current.status).toBe('ok');
+      rerender({ status: 'Running', managed: false, paused: true });
+      expect(result.current.status).toBe('paused');
+      expect(result.current.services).toEqual({});
+      rerender({ status: 'Stopped', managed: true, paused: true });
+      await advance(45_000);
+      expect(result.current.status).toBe('paused');
+      expect(probe).toHaveBeenCalledTimes(1);
+      rerender({ status: 'Stopped', managed: true, paused: false });
+      expect(result.current.status).toBe('pending');
+      await advance(0);
+      expect(result.current.status).toBe('ok');
+      rerender({ status: 'Stopped', managed: false, paused: false });
+      await advance(45_000);
+      expect(result.current.status).toBe('stopped');
+      expect(result.current.checkedAt).toBe(0);
+      expect(result.current.services).toEqual({});
+      expect(probe).toHaveBeenCalledTimes(2);
+      unmount();
+    });
+
+    it('never displays the old session during an identity change or accepts its late refresh', async () => {
+      const seen: string[] = [];
+      const { result, rerender, unmount } = renderHook(
+        (identity) => {
+          const health = useServiceHealth('Running', false, false, identity);
+          seen.push(health.status);
+          return health;
+        },
+        { initialProps: 'A' }
+      );
+      await advance(0);
+      probe.mockImplementationOnce(() => delayedProbe(1_000));
+      await advance(15_000);
+      probe.mockImplementationOnce(async () => ({
+        ...healthy(),
+        status: 'failed',
+        services: {},
+        serviceStatus: { Discord: 'DNS_FAILURE' },
+      }));
+      seen.length = 0;
+      rerender('B');
+      expect(seen[0]).toBe('pending');
+      expect(result.current.services).toEqual({});
+      await advance(0);
+      expect(result.current.status).toBe('failed');
+      await advance(1_000);
+      expect(result.current.status).toBe('failed');
+      expect(result.current.services).toEqual({});
+      unmount();
+    });
+
+    it('ignores a late reply after stopping and does not restart polling after unmount', async () => {
+      probe.mockImplementation(() => delayedProbe(1_000));
+      const { result, rerender, unmount } = renderHook((status) => useServiceHealth(status, false, false, 'A'), {
+        initialProps: 'Running',
+      });
+      await advance(0);
+      rerender('Stopped');
+      await advance(1_000);
+      expect(result.current.status).toBe('stopped');
+      expect(result.current.services).toEqual({});
+      rerender('Running');
+      await advance(0);
+      unmount();
+      await advance(60_000);
+      expect(probe).toHaveBeenCalledTimes(2);
+    });
+
+    it('clears prior readings on transport errors and malformed replies and recovers on the next valid check', async () => {
+      const { result, unmount } = renderHook(() => useServiceHealth('Running', false, false, 'A'));
+      await advance(0);
+      expect(result.current.status).toBe('ok');
+      probe.mockRejectedValueOnce(new Error('Network error'));
+      await advance(15_000);
+      expect(result.current.status).toBe('error');
+      expect(result.current.services).toEqual({});
+      for (const invalid of [{ checkedAt: 0 }, { services: {} }, { services: { Discord: -1 } }, { status: 'failed' }]) {
+        probe.mockResolvedValueOnce({ ...healthy(), ...invalid });
+        await advance(15_000);
+        expect(result.current.status).toBe('error');
+        expect(result.current.services).toEqual({});
+      }
+      await advance(15_000);
+      expect(result.current.status).toBe('ok');
+      unmount();
     });
   });
 

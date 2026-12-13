@@ -410,7 +410,7 @@ func (s *productVNextService) RunWithProgress(ctx context.Context, input AutoTun
 		}
 	}
 
-	tracker.emit("baseline", "Измерение прямого соединения и контрольного узла...", 25)
+	tracker.emit("baseline", "Проверка цели и контрольного узла без движка UNBOUND на текущем маршруте...", 25)
 	var result autotunevnext.Result
 	if s.deps.scopeResolver != nil {
 		scope, scopeErr := s.deps.scopeResolver.ResolveServiceScope(ctx, target)
@@ -468,6 +468,11 @@ func mapAutoTuneVNextResult(result autotunevnext.Result, publicTarget string) Au
 		mapped.Recommendation.ReasonCodes = append(mapped.Recommendation.ReasonCodes, candidate.ReasonCodes...)
 	}
 	for _, experiment := range result.Experiments {
+		if experiment.Outcome == autotunevnext.OutcomeLifecycleFailure {
+			for _, reason := range experiment.RejectionReasons {
+				mapped.LifecycleErrors = append(mapped.LifecycleErrors, AutoTuneVNextLifecycleError{Code: reason.Code})
+			}
+		}
 		mapped.CandidateOutcomes = append(mapped.CandidateOutcomes, AutoTuneVNextCandidateOutcome{
 			StrategyID: experiment.StrategyID, Fingerprint: experiment.Fingerprint,
 			PlannerStatus: string(experiment.PlannerStatus), Outcome: string(experiment.Outcome),

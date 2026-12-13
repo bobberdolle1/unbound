@@ -5,8 +5,6 @@ import (
 	"encoding/json"
 	"os"
 	"os/exec"
-	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -18,44 +16,12 @@ func engineStarted(output string) bool {
 		strings.Contains(output, "Press Ctrl+C")
 }
 
-// testBinaryPath returns a temp path with the executable suffix the host OS
-// expects. Hardcoding ".exe" made these tests Windows-only for no reason.
-func testBinaryPath(name string) string {
-	if runtime.GOOS == "windows" {
-		name += ".exe"
-	}
-	return filepath.Join(os.TempDir(), name)
-}
-
-// skipIfNoRuntimeEnvironment skips when the CLI could not get far enough to
-// exercise what the test is checking. Only Windows embeds its bypass engine;
-// on Linux and macOS nfqws comes from the user's package manager, so a runner
-// without it is an environment gap rather than a regression.
-func skipIfNoRuntimeEnvironment(t *testing.T, output string) {
-	t.Helper()
-	switch {
-	case strings.Contains(output, "privileges required"),
-		strings.Contains(output, "Run as administrator"),
-		strings.Contains(output, "Root privileges required"),
-		strings.Contains(output, "Permission denied"),
-		strings.Contains(output, "you must be root"),
-		strings.Contains(output, "pfctl single-prompt setup"),
-		strings.Contains(output, "with administrator privileges"),
-		strings.Contains(output, "failed to create sudoers file"),
-		strings.Contains(output, "sudo: a password is required"):
-		t.Skip("Skipping CLI E2E test - requires administrator/root privileges")
-	case strings.Contains(output, "не найден бинарник движка"),
-		strings.Contains(output, "No bypass engine is available"):
-		t.Skip("Skipping CLI E2E test - no bypass engine installed on this host")
-	}
-}
-
 func firstCLIProfile(t *testing.T, binary string) string {
 	t.Helper()
 	cmd := exec.Command(binary, "--list-profiles", "--json")
+	cmd.Env = isolatedConfigEnv(t)
 	output, err := cmd.CombinedOutput()
 	if err != nil {
-		skipIfNoRuntimeEnvironment(t, string(output))
 		t.Fatalf("could not list native profiles: %v\n%s", err, output)
 	}
 	var catalog map[string][]string
@@ -71,22 +37,17 @@ func firstCLIProfile(t *testing.T, binary string) string {
 	return ""
 }
 
+// A temporary HOME does not isolate system SOCKS, WinDivert or NFQUEUE.
+func requirePhysicalCLI(t *testing.T) {
+	t.Helper()
+	if os.Getenv("UNBOUND_PHYSICAL_ACCEPT") != "1" {
+		t.Skip("physical CLI activation requires UNBOUND_PHYSICAL_ACCEPT=1 on a lab host")
+	}
+}
+
 func TestCLIHeadlessMode(t *testing.T) {
-	if runtime.GOOS != "windows" && os.Geteuid() != 0 {
-		t.Skip("Skipping CLI headless start test - requires root privileges on Unix platforms")
-	}
-	t.Log("Building temporary test binary...")
-
-	tempBinary := testBinaryPath("temp_unbound_test")
-	defer os.Remove(tempBinary)
-
-	buildCmd := exec.Command("go", "build", "-o", tempBinary, "..")
-	buildOutput, err := buildCmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("Failed to build test binary: %v\nOutput: %s", err, string(buildOutput))
-	}
-
-	t.Log("Test binary built successfully at:", tempBinary)
+	requirePhysicalCLI(t)
+	tempBinary := buildTestBinary(t)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -96,6 +57,7 @@ func TestCLIHeadlessMode(t *testing.T) {
 	t.Logf("Executing CLI mode with --cli --profile='%s' --debug", profileName)
 
 	cmd := exec.CommandContext(ctx, tempBinary, "--cli", "--profile="+profileName, "--debug", "--run-duration=1s")
+	cmd.Env = isolatedConfigEnv(t)
 	outputBytes, err := cmd.CombinedOutput()
 	outputStr := string(outputBytes)
 	started := engineStarted(outputStr)
@@ -109,7 +71,6 @@ func TestCLIHeadlessMode(t *testing.T) {
 	t.Logf("CLI Output (raw length: %d, cleaned length: %d):\n%s", len(outputStr), len(cleanOutput), cleanOutput)
 	t.Logf("First 100 bytes (hex): %x", outputBytes[:min(100, len(outputBytes))])
 
-	skipIfNoRuntimeEnvironment(t, cleanOutput)
 	if !started {
 		t.Fatalf("CLI exited before the engine reported a successful start: %v\n%s", err, cleanOutput)
 	}
@@ -127,7 +88,10 @@ func TestCLIHeadlessMode(t *testing.T) {
 		t.Fatalf("CLI exited with an error after startup: %v\n%s", err, cleanOutput)
 	}
 
-	if !strings.Contains(cleanOutput, "Engine stopped") {
+	if !strings.Contains(cleanOutput, "Debug: ENABLED") {
+		t.Fatal("CLI did not enable debug mode")
+	}
+	if !strings.Contains(cleanOutput, "Engine stopped") || strings.Contains(cleanOutput, "Error stopping engine") {
 		t.Fatal("CLI did not complete graceful engine shutdown")
 	}
 
@@ -197,58 +161,12 @@ func TestCLIHeadlessMode(t *testing.T) {
 }
 
 func TestCLIWithInvalidProfile(t *testing.T) {
-	t.Log("Building temporary test binary...")
-
-	tempBinary := testBinaryPath("temp_unbound_test2")
-	defer os.Remove(tempBinary)
-
-	buildCmd := exec.Command("go", "build", "-o", tempBinary, "..")
-	buildOutput, err := buildCmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("Failed to build test binary: %v\nOutput: %s", err, string(buildOutput))
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-
-	cmd := exec.CommandContext(ctx, tempBinary, "--cli", "--profile=NonExistentProfile")
-	output, _ := cmd.CombinedOutput()
-	outputStr := string(output)
-
-	t.Log("CLI Output with invalid profile:\n", outputStr)
-
-	skipIfNoRuntimeEnvironment(t, outputStr)
-
-	if !strings.Contains(outputStr, "UNBOUND") {
-		t.Error("CLI did not initialize properly even with invalid profile")
-	}
-}
-
-func TestCLIDebugMode(t *testing.T) {
-	t.Log("Building temporary test binary...")
-
-	tempBinary := testBinaryPath("temp_unbound_test3")
-	defer os.Remove(tempBinary)
-
-	buildCmd := exec.Command("go", "build", "-o", tempBinary, "..")
-	buildOutput, err := buildCmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("Failed to build test binary: %v\nOutput: %s", err, string(buildOutput))
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-
-	profileName := firstCLIProfile(t, tempBinary)
-	cmd := exec.CommandContext(ctx, tempBinary, "--cli", "--profile="+profileName, "--debug")
-	output, _ := cmd.CombinedOutput()
-	outputStr := string(output)
-
-	t.Log("CLI Debug Output:\n", outputStr)
-
-	skipIfNoRuntimeEnvironment(t, outputStr)
-
-	if !strings.Contains(outputStr, "Debug") && !strings.Contains(outputStr, "ENABLED") && !strings.Contains(outputStr, "debug") {
-		t.Log("Warning: Debug mode flag may not be reflected in output (non-critical)")
+	requirePhysicalCLI(t)
+	bin := buildTestBinary(t)
+	out, code := runBinaryWithEnv(t, bin, 30*time.Second, isolatedConfigEnv(t),
+		"--cli", "--profile=NonExistentProfile", "--run-duration=1s")
+	if code <= 0 || !strings.Contains(out, "Failed to start engine:") ||
+		!strings.Contains(out, "NonExistentProfile") || engineStarted(out) {
+		t.Fatalf("expected rejection before engine activation, exit=%d\n%s", code, out)
 	}
 }

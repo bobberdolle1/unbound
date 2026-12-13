@@ -18,7 +18,19 @@ GitHub release immutability is not currently enforced by repository settings, so
 
 Локальный coordinator запускает `scripts/release/local_release_windows.ps1 VERSION EXPECTED_COMMIT` на Windows release-host, `scripts/release/local_release_macos.sh VERSION EXPECTED_COMMIT` на macOS release-host и `scripts/release/local_release_linux.sh VERSION EXPECTED_COMMIT` на Linux `x86_64` release-host. Каждый отклоняет dirty/wrong checkout, запускает repository-owned canonical gate, внедряет release identity, собирает только поддерживаемый артефакт, проверяет embedded identity и пишет machine-readable evidence. Linux coordinator создаёт только экспериментальный CLI `tar.gz`; он не включает GUI.
 
-Для сборки единого `SHA256SUMS.txt` и `RELEASE_MANIFEST.json` используйте `scripts/release/assemble_local_release.sh VERSION EXPECTED_COMMIT OUTPUT_DIRECTORY ARTIFACT...`; ему нужны фактические `UNBOUND_WINDOWS_BUILT_AT`, `UNBOUND_MACOS_BUILT_AT` и `UNBOUND_LINUX_BUILT_AT` из platform evidence. Linux entry имеет `platform=linux`, `architecture=amd64`, `experimental=true`. До и после upload запускайте `scripts/release/verify_release_artifacts.sh VERSION EXPECTED_COMMIT OUTPUT_DIRECTORY`. Эти scripts не используют GitHub Actions как release authority.
+Для сборки единого `SHA256SUMS.txt` и `RELEASE_MANIFEST.json` используйте `scripts/release/assemble_local_release.sh VERSION EXPECTED_COMMIT OUTPUT_DIRECTORY ARTIFACT...`; передавайте **пустой** каталог и ровно пять публичных артефактов по имени, а не `release/*.zip`. Нужны фактические `UNBOUND_WINDOWS_BUILT_AT`, `UNBOUND_MACOS_BUILT_AT` и `UNBOUND_LINUX_BUILT_AT` из platform evidence. Linux entry имеет `platform=linux`, `architecture=amd64`, `experimental=true`. До и после upload запускайте `scripts/release/verify_release_artifacts.sh VERSION EXPECTED_COMMIT OUTPUT_DIRECTORY`. Эти scripts не используют GitHub Actions как release authority.
+
+### Windows: публичный архив и физическая приёмка
+
+`CLEANUP` сравнивает состояние WinDivert и каталоги `runtime-*` до запуска и после выхода процессов. Изменение состояния драйвера, новый оставшийся каталог или невозможность проверки не дают подтвердить очистку. Не останавливайте общий драйвер и не удаляйте `.sys` вручную: сначала проверьте, какие программы его используют.
+
+`TLS_PROBE_OUTPUT` проверяет, что `--test` завершился и вернул по одному результату для каждой из пяти целей. `PASS` относится к полноте отчёта. Смотрите `reachable` и `failed` отдельно: TLS на текущем маршруте не подтверждает работу приложения, воспроизведение видео или эффект UNBOUND. Для полной диагностики используйте Doctor в интерфейсе.
+
+- `release/unbound-v<VERSION>-windows-amd64.zip` — единственный Windows-архив для публикации. В нём остаются штатные CLI-лаунчеры `.cmd`, документация, лицензии, `ENGINE_PROVENANCE.json` и `CANDIDATE.json`.
+- `release/unbound-v<VERSION>-windows-amd64-qa.zip` — локальный комплект с тем же `Unbound.exe` и скриптами приёмки. Не загружайте его в GitHub, не включайте в публичные манифесты. SHA-256 обоих ZIP и исполняемого файла записаны в локальном `release/windows-release-evidence.json`.
+- Распаковывайте архивы в **разные пустые каталоги**. У каждого собственный `BUNDLE_SHA256SUMS.txt`; сверяйте все файлы, включая `CANDIDATE.json`, и SHA-256 бинарника. Добавление QA-скриптов в публичный каталог нарушит проверку целостности.
+- До запуска любых скриптов сверьте SHA-256 QA-архива с доверенной контрольной суммой сборки. Внутренний манифест не подтверждает происхождение архива. На выделенном стенде для предварительной проверки кандидата используйте `final_acceptance.cmd` из распакованного QA-комплекта с правами администратора.
+- Для приёмки опубликованного релиза запустите оттуда `run_published_release_acceptance.ps1`, передав `-ArchivePath` **скачанного публичного ZIP**, `-ExpectedArchiveSHA256` из опубликованного `SHA256SUMS.txt`, `-ExpectedVersion`, `-ExpectedCommit` и `-OutputRoot` вне обоих каталогов. Проверка QA-комплекта не заменяет приёмку опубликованного артефакта.
 
 
 ## Build identity

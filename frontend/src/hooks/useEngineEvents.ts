@@ -1,5 +1,5 @@
 import { useEffect, useRef } from 'react';
-import { AutotuneProgressData, eventBus, windowService } from '../services/window';
+import { AutotuneCompletion, AutotuneProgressData, eventBus, windowService } from '../services/window';
 import { backendService } from '../services/backend';
 
 export interface UseEngineEventsProps {
@@ -11,7 +11,7 @@ export interface UseEngineEventsProps {
   onAutotuneProgress: (data: AutotuneProgressData) => void;
   onAutotuneLog: (msg: string) => void;
   onEngineLog: (msg: string) => void;
-  onAutotuneComplete: (data: { success: boolean; profile?: string; error?: string }) => void;
+  onAutotuneComplete: (data: AutotuneCompletion) => void;
   onProfileChanged?: (profile: string) => void;
   onProfileError?: (msg: string) => void;
 }
@@ -39,7 +39,6 @@ export function useEngineEvents(props: UseEngineEventsProps) {
 
       eventBus.onEngineError((msg: string) => {
         windowService.showNotification('Ошибка движка', msg);
-        handlersRef.current.onStatusChange('Stopped');
       }),
 
       eventBus.onNotification((data) => {

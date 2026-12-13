@@ -10,6 +10,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"unbound/engine/internal/configdir"
 )
 
 // TestMacOSProviderNoSudoersOrNOPASSWD is a regression test ensuring the
@@ -81,6 +83,51 @@ func TestMacOSProfilesHaveDPIArgs(t *testing.T) {
 	}
 }
 
+func TestMacOSWebRulesUseManagedListsWithoutChangingOtherPorts(t *testing.T) {
+	restore := configdir.SetForTest(t.TempDir())
+	defer restore()
+	dir, err := configdir.GetListsDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range macWebLists {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("target.example\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for name, profile := range macBuiltinProfiles {
+		args, err := profile.socksArgs("9888")
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		for _, rule := range strings.Split(strings.Join(args, "\n"), "\n--new\n") {
+			web := strings.Contains(rule, "--filter-tcp=80\n") || strings.Contains(rule, "--filter-tcp=443\n")
+			if web != strings.Contains(rule, "--hostlist="+dir+string(os.PathSeparator)) {
+				t.Errorf("%s unexpectedly scoped or unscoped: %s", name, rule)
+			}
+			if web && strings.HasPrefix(name, "YouTube") && !strings.Contains(rule, "youtubeGV.txt") {
+				t.Errorf("missing media list: %s", rule)
+			}
+		}
+	}
+	if err := os.Truncate(filepath.Join(dir, "discord.txt"), 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := macBuiltinProfiles["Discord TCP Bypass (Web / Gateway)"].socksArgs("9888"); err == nil {
+		t.Fatal("empty list must not apply the Discord profile to unrelated HTTPS traffic")
+	}
+	if err := os.Remove(filepath.Join(dir, "youtube.txt")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := macBuiltinProfiles["Ultimate Bypass (Multi-Strategy)"].socksArgs("9888"); err == nil {
+		t.Fatal("missing lists must not fall back to processing all web traffic")
+	}
+	custom := macProfile{Args: []string{"--bind-addr=127.0.0.1", "--filter-tcp=443", "--split-pos=1"}}
+	if args, err := custom.socksArgs("9888"); err != nil || strings.Contains(strings.Join(args, " "), "--hostlist=") {
+		t.Fatalf("unexpected change to custom profile: %v %v", args, err)
+	}
+}
+
 // TestMacOSProfileOrderComplete verifies that every entry in macProfileOrder
 // exists in macBuiltinProfiles (no dangling references in the UI list).
 func TestMacOSProfileOrderComplete(t *testing.T) {
@@ -136,9 +183,6 @@ func TestMacOSProviderResolveCustomProfile(t *testing.T) {
 	if err != nil {
 		t.Fatalf("resolveProfile error: %v", err)
 	}
-	if profile.BlockQUIC {
-		t.Fatal("custom profile unexpectedly blocks unrelated UDP/443 traffic")
-	}
 	if !strings.Contains(strings.Join(profile.Args, " "), "--bind-addr=127.0.0.1") {
 		t.Error("custom profile is missing --bind-addr=127.0.0.1")
 	}
@@ -152,14 +196,80 @@ func TestMacOSProviderInitialStatus(t *testing.T) {
 	}
 }
 
-// TestQUICBlockIsProfileSpecific verifies that only profiles which explicitly
-// need TCP fallback can block UDP/443 at the PF layer.
-func TestQUICBlockIsProfileSpecific(t *testing.T) {
-	for name, profile := range macBuiltinProfiles {
-		wantBlock := name == "Ultimate Bypass (Multi-Strategy)" || name == "YouTube QUIC Aggressive"
-		if profile.BlockQUIC != wantBlock {
-			t.Errorf("profile %q BlockQUIC = %t, want %t", name, profile.BlockQUIC, wantBlock)
+func TestMacOSSocksServiceRequiresAnExactActiveRoute(t *testing.T) {
+	const order = `(1) USB LAN
+(Hardware Port: Ethernet, Device: en10)
+(*) Disabled
+(Hardware Port: Disabled adapter, Device: en1)
+(2) Wi-Fi Office
+(Hardware Port: Wi-Fi, Device: en1)`
+	service, err := socksServiceForRoute("  interface: en1\n", order)
+	if err != nil || service != "Wi-Fi Office" {
+		t.Fatalf("service = %q, err = %v", service, err)
+	}
+	for _, tc := range []struct{ route, services string }{
+		{"", order}, {"interface: utun3", order}, {"interface: en0", order},
+		{"interface: en1", order + "\n(3) Duplicate\n(Hardware Port: Wi-Fi, Device: en1)"},
+	} {
+		if got, err := socksServiceForRoute(tc.route, tc.services); err == nil || got != "" {
+			t.Fatalf("unsafe fallback to %q for %q", got, tc.route)
 		}
+	}
+}
+
+func TestMacOSSocksRestorePreservesReplacement(t *testing.T) {
+	restore := socksRestore{saved: socksProxyState{Service: "Ethernet"}}
+	read := func(service string) (socksProxyState, error) {
+		return socksProxyState{Service: service, Host: "127.0.0.1", Port: "1080", Enabled: true}, nil
+	}
+	if err := restore.restore(read, func(...string) error {
+		t.Fatal("overwrote the user's new SOCKS proxy")
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestMacOSSocksRestoreRetriesDisable(t *testing.T) {
+	saved := socksProxyState{Service: "Ethernet", Host: "old.example", Port: "1080"}
+	restore := socksRestore{saved: saved}
+	state := socksProxyState{Service: "Ethernet", Host: "127.0.0.1", Port: tpwsPort, Enabled: true}
+	read := func(string) (socksProxyState, error) { return state, nil }
+	denied := errors.New("disable failed")
+	first := true
+	write := func(args ...string) error {
+		switch strings.Join(args, " ") {
+		case "-setsocksfirewallproxy Ethernet old.example 1080":
+			if state.Host == saved.Host {
+				t.Fatal("rewrote already restored endpoint")
+			}
+			state.Host, state.Port, state.Enabled = saved.Host, saved.Port, true
+		case "-setsocksfirewallproxystate Ethernet off":
+			if first && state.Host == saved.Host {
+				first = false
+				return denied
+			}
+			state.Enabled = false
+		default:
+			t.Fatalf("unexpected settings change: %q", args)
+		}
+		return nil
+	}
+	if err := restore.restore(read, write); !errors.Is(err, denied) {
+		t.Fatalf("disable failure lost: %v", err)
+	}
+	if err := restore.restore(read, write); err != nil || state != saved {
+		t.Fatalf("restore retry: state=%+v err=%v", state, err)
+	}
+}
+
+func TestMacOSUnknownProfileCannotActivateDefault(t *testing.T) {
+	p := NewZapretMacOSProvider("").(*ZapretMacOSProvider)
+	if _, err := p.resolveProfile("NonExistentProfile"); err == nil {
+		t.Fatal("an unknown profile must not select a system SOCKS configuration")
+	}
+	if profile, err := p.resolveProfile(""); err != nil || len(profile.Args) == 0 {
+		t.Fatalf("omitted profile should still resolve to the default: %v", err)
 	}
 }
 
@@ -226,6 +336,16 @@ func TestParseSystemSocksOutput(t *testing.T) {
 			name:   "disabled proxy retains configured endpoint",
 			output: "Enabled: No\nServer: proxy.example\nPort: 1080\n",
 			want:   socksProxyState{Service: "Wi-Fi", Host: "proxy.example", Port: "1080"},
+		},
+		{
+			name:    "authenticated proxy cannot be safely restored",
+			output:  "Enabled: No\nServer: example.org\nPort: 1080\nAuthenticated Proxy Enabled: 1\n",
+			wantErr: true,
+		},
+		{
+			name:    "disabled proxy with unusable endpoint",
+			output:  "Enabled: No\nServer: example.org\nPort: 0\n",
+			wantErr: true,
 		},
 		{
 			name:    "enabled proxy missing endpoint",

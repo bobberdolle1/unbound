@@ -2,13 +2,15 @@
 
 package engine
 
-import "syscall"
+import (
+	"os/exec"
+	"syscall"
+)
+
+func startLabCommand(cmd *exec.Cmd) (func() error, error) {
+	return nil, cmd.Start()
+}
 
 func GetHiddenSysProcAttr() *syscall.SysProcAttr {
 	return &syscall.SysProcAttr{}
-}
-
-// AddDefenderExclusion is a no-op on non-Windows platforms
-func AddDefenderExclusion() error {
-	return nil
 }

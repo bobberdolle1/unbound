@@ -188,27 +188,35 @@ func LoadDiscoveredProfiles() ([]DiscoveredProfile, error) {
 
 // SaveDiscoveredProfile stores a discovered candidate strategy into discovered_profiles.json.
 // It creates a unique ID, timestamps the entry, and performs an atomic write with domain scoping.
-func SaveDiscoveredProfile(name string, candidate StrategyCandidate, targetHost string) error {
-	discoveredProfilesMu.Lock()
-	defer discoveredProfilesMu.Unlock()
-
-	filePath, err := GetDiscoveredProfilesPath()
-	if err != nil {
-		return err
-	}
-
+func SaveDiscoveredProfile(name string, candidate StrategyCandidate, targetHost string) (DiscoveredProfile, error) {
 	cleanName := strings.TrimSpace(name)
 	if cleanName == "" {
 		cleanName = fmt.Sprintf("Discovered - %s", candidate.Name)
 	}
+	listsDir, err := GetListsDir()
+	if err != nil {
+		return DiscoveredProfile{}, err
+	}
+	if reservedName(windowsBuiltins("", listsDir), cleanName) {
+		return DiscoveredProfile{}, fmt.Errorf("имя «%s» занято встроенным профилем", cleanName)
+	}
 
+	discoveredProfilesMu.Lock()
+	defer discoveredProfilesMu.Unlock()
+	filePath, err := GetDiscoveredProfilesPath()
+	if err != nil {
+		return DiscoveredProfile{}, err
+	}
 	var profiles []DiscoveredProfile
 	data, err := os.ReadFile(filePath)
 	if err == nil {
-		_ = json.Unmarshal(data, &profiles)
+		if err := json.Unmarshal(data, &profiles); err != nil {
+			return DiscoveredProfile{}, fmt.Errorf("failed to decode %s: %w", DiscoveredProfilesFileName, err)
+		}
+	} else if !os.IsNotExist(err) {
+		return DiscoveredProfile{}, err
 	}
 
-	listsDir, _ := GetListsDir()
 	id := fmt.Sprintf("disc_%d", time.Now().UnixNano())
 	effectiveProto := candidate.TestedProtocol
 	if effectiveProto == "" || effectiveProto == "ANY" {
@@ -235,6 +243,7 @@ func SaveDiscoveredProfile(name string, candidate StrategyCandidate, targetHost 
 	for i, p := range profiles {
 		if strings.EqualFold(p.Name, cleanName) {
 			newProf.ID = p.ID
+			newProf.Name = p.Name
 			profiles[i] = newProf
 			found = true
 			break
@@ -246,20 +255,20 @@ func SaveDiscoveredProfile(name string, candidate StrategyCandidate, targetHost 
 
 	outBytes, err := json.MarshalIndent(profiles, "", "  ")
 	if err != nil {
-		return fmt.Errorf("failed to encode profiles: %w", err)
+		return DiscoveredProfile{}, fmt.Errorf("failed to encode profiles: %w", err)
 	}
 
 	tmpPath := filePath + ".tmp"
 	if err := os.WriteFile(tmpPath, outBytes, 0644); err != nil {
-		return fmt.Errorf("failed to write %s: %w", tmpPath, err)
+		return DiscoveredProfile{}, fmt.Errorf("failed to write %s: %w", tmpPath, err)
 	}
 
 	if err := os.Rename(tmpPath, filePath); err != nil {
 		_ = os.Remove(tmpPath)
-		return fmt.Errorf("failed to commit %s: %w", filePath, err)
+		return DiscoveredProfile{}, fmt.Errorf("failed to commit %s: %w", filePath, err)
 	}
 
 	GetLogger().Infof("Lab", "[LAB] saved discovered profile %q with %d runtime args (target=%s) into %s",
-		cleanName, len(newProf.Args), targetHost, filePath)
-	return nil
+		newProf.Name, len(newProf.Args), targetHost, filePath)
+	return newProf, nil
 }

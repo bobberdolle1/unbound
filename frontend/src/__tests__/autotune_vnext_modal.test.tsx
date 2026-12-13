@@ -25,8 +25,8 @@ const result = (overrides: Record<string, unknown> = {}) =>
     ...overrides,
   });
 
-async function openModal(platform: string = 'windows', onRunningChange = vi.fn()) {
-  render(<AutoTuneVNextModal isOpen={true} onClose={vi.fn()} onRunningChange={onRunningChange} platform={platform} />);
+async function openModal(platform: string = 'windows', onRunningChange = vi.fn(), onLegacyAutoTune = vi.fn()) {
+  render(<AutoTuneVNextModal isOpen={true} onClose={vi.fn()} onRunningChange={onRunningChange} onLegacyAutoTune={onLegacyAutoTune} platform={platform} />);
   await screen.findByRole('dialog');
   await waitFor(() => expect(backendService.getAutoTuneVNextExperimentConfig).toHaveBeenCalled());
 }
@@ -139,7 +139,7 @@ describe('primary AutoTune vNext modal', () => {
     const onRunningChange = vi.fn();
     await openModal('windows', onRunningChange);
 
-    const revertBtn = (await screen.findByText('Отключить / Вернуть прямое подключение')) as HTMLButtonElement;
+    const revertBtn = (await screen.findByText('Отключить и восстановить исходное состояние')) as HTMLButtonElement;
     fireEvent.click(revertBtn);
 
     expect(onRunningChange).toHaveBeenCalledWith(true);
@@ -188,27 +188,36 @@ describe('primary AutoTune vNext modal', () => {
   });
 
   it('runs multi-host ServiceGraph presets and supports reverting ServiceGraph', async () => {
-    const runGraph = vi.spyOn(backendService, 'autoTuneVNextServiceGraph').mockResolvedValue({
-      status: 'APPLIED',
+    const hosts = ['www.youtube.com', 'youtubei.googleapis.com', 'i.ytimg.com'];
+    const preview = {
+      status: 'SERVICE_GRAPH_VERIFIED_FIXED',
       preset_id: 'youtube',
-      hosts: ['www.youtube.com', 'youtubei.googleapis.com', 'i.ytimg.com'],
-      verified_hosts: ['www.youtube.com', 'youtubei.googleapis.com'],
-      applied: true,
-      summary: 'Пакетная стратегия проверена и применена для YouTube.',
+      strategy_id: 'prod-tls-multisplit-1-v1',
+      hosts,
+      verified_hosts: hosts,
+      applied: false,
+      summary: 'Исходное состояние восстановлено.',
       errors: [],
-    });
+    };
+    const runGraph = vi.spyOn(backendService, 'autoTuneVNextServiceGraph')
+      .mockResolvedValueOnce(preview)
+      .mockResolvedValueOnce({ ...preview, applied: true, summary: 'Пакетная стратегия проверена и применена для YouTube.' });
     const revertGraph = vi.spyOn(backendService, 'revertAutoTuneVNextServiceGraph').mockResolvedValue(undefined);
 
     await openModal();
     fireEvent.click(screen.getByText('Мульти-хост (ServiceGraph)'));
     expect(screen.getByText('www.youtube.com')).toBeDefined();
+    fireEvent.click(screen.getByText('Запустить подбор ServiceGraph'));
+    const apply = await screen.findByText('Перепроверить и применить стратегию');
+    expect(runGraph).toHaveBeenCalledWith('youtube', '');
+    expect(screen.queryByText('Отключить ServiceGraph')).toBeNull();
 
     vi.spyOn(backendService, 'getAutoTuneVNextManagedStatus').mockResolvedValueOnce(
       status({ state: 'VNEXT_MANAGED_ACTIVE', active: true, strategy_id: 'prod-tls-multisplit-1-v1', target: 'https://www.youtube.com/' })
     );
 
-    fireEvent.click(screen.getByText('Запустить подбор ServiceGraph'));
-    await waitFor(() => expect(runGraph).toHaveBeenCalledWith('youtube'));
+    fireEvent.click(apply);
+    await waitFor(() => expect(runGraph).toHaveBeenCalledWith('youtube', preview.strategy_id));
 
     expect(await screen.findByText('Пакетная стратегия проверена и применена для YouTube.')).toBeDefined();
     expect(screen.queryByText('Стратегия применена')).toBeNull();
@@ -217,9 +226,12 @@ describe('primary AutoTune vNext modal', () => {
   });
 
   it('displays History Ledger stats, clears history, and renders macOS tpws guidance banner', async () => {
-    await openModal('darwin');
+    const legacy = vi.fn();
+    await openModal('darwin', vi.fn(), legacy);
     expect(screen.getByText(/режим проксирования tpws/i)).toBeDefined();
-    expect(screen.getByText(/Strategy Lab/i)).toBeDefined();
+    expect(screen.queryByText('Один узел (HTTPS)')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Подобрать готовый профиль' }));
+    expect(legacy).toHaveBeenCalledTimes(1);
     expect(screen.getByText(/Записей: 3 · Успешных: 2 · Неудачных: 1/i)).toBeDefined();
 
     vi.spyOn(backendService, 'getAutoTuneVNextHistorySummary').mockResolvedValueOnce({
@@ -248,24 +260,21 @@ describe('AutoTune cutover & MainControlView managed states', () => {
     selectedEngine: 'zapret',
     handleToggleFavorite: vi.fn(),
     favoriteProfiles: [],
-    handleAutoTune: vi.fn(),
     openAutoTuneVNext: vi.fn(),
     vNextRunning: false,
     isScanning: false,
     scanProgress: '',
     autotuneProgress: null,
     handleCancelAutoTune: vi.fn(),
-    livePingData: { active: false, latency: 0, status: 'disconnected' },
-    pingHistory: [],
+    serviceHealth: { status: 'stopped' as const, checkedAt: 0, services: {}, serviceStatus: {}, uncertain: false },
+    onOpenDiagnostics: vi.fn(),
   };
 
-  it('routes the primary action to vNext and retains explicit Legacy AutoTune fallback', () => {
-    const legacy = vi.fn();
+  it('offers one entry point for strategy selection', () => {
     const vnext = vi.fn();
     render(
       <MainControlView
         {...baseProps}
-        handleAutoTune={legacy}
         openAutoTuneVNext={vnext}
         managedState={{ state: 'DIRECT', active: false, needs_revalidation: false }}
         revertManaged={vi.fn()}
@@ -273,8 +282,8 @@ describe('AutoTune cutover & MainControlView managed states', () => {
     );
     fireEvent.click(screen.getByText('Автоподбор стратегии'));
     expect(vnext).toHaveBeenCalledTimes(1);
-    fireEvent.click(screen.getByText('Legacy AutoTune'));
-    expect(legacy).toHaveBeenCalledTimes(1);
+    expect(screen.queryByText('Legacy AutoTune')).toBeNull();
+    expect(screen.queryByText('Подобрать готовый профиль')).toBeNull();
   });
 
   it('shows factual banners and actions for all managed, dormant, stale, pending, and error states', () => {

@@ -19,6 +19,7 @@ import (
 	"syscall"
 	"time"
 	"unbound/engine"
+	"unbound/engine/autotunevnext"
 	"unbound/engine/providers"
 
 	"github.com/wailsapp/wails/v2"
@@ -39,10 +40,11 @@ func main() {
 	}
 	cliMode := flag.Bool("cli", false, "Run in headless CLI mode")
 	profileName := flag.String("profile", "", "Profile to use in CLI mode (default: interactive selection)")
-	autoTuneMode := flag.Bool("autotune", false, "Run AutoTune benchmark in CLI mode and start the best profile")
+	autoTuneMode := flag.Bool("autotune", false, "Start a profile only if it restores TLS targets without regressions")
 	autoTuneVNextMode := flag.Bool("autotune-vnext", false, "Run experimental AutoTune vNext without activating a selected strategy")
 	autoTuneVNextTarget := flag.String("autotune-vnext-target", "", "Explicit HTTPS target for --autotune-vnext")
 	servicePreset := flag.String("service-preset", "", "Bounded multi-host service preset for --autotune-vnext (youtube or discord)")
+	applyServiceStrategy := flag.String("apply-service-strategy", "", "Revalidate and temporarily run this service strategy ID (requires --run-duration)")
 	testMode := flag.Bool("test", false, "Run quick connectivity diagnostic probe for targets and exit")
 	observeURL := flag.String("observe", "", "Run a read-only TCP/TLS/HTTP observation for an HTTPS URL")
 	observeProtocol := flag.String("observe-protocol", "tcp", "Observation transport: tcp or quic")
@@ -70,7 +72,7 @@ func main() {
 		flag.PrintDefaults()
 		fmt.Println("\nExamples:")
 		fmt.Println("  unbound --cli                                Run headless CLI mode")
-		fmt.Println("  unbound --cli --autotune                     Run AutoTune in CLI and start best profile")
+		fmt.Println("  unbound --cli --autotune                     Start a profile only on improvement")
 		fmt.Println("  unbound --cli --autotune-vnext --autotune-vnext-target https://example.com")
 		fmt.Println("  unbound --cli --autotune-vnext --service-preset youtube")
 		fmt.Println("  unbound --cli --profile=\"Alternative 2\"       Start CLI with specific profile")
@@ -83,6 +85,9 @@ func main() {
 	}
 
 	flag.Parse()
+	if err := validateServiceApply(*autoTuneVNextMode, *servicePreset, *applyServiceStrategy, *runDuration); err != nil {
+		log.Fatal(err)
+	}
 	if !isBindingsBuild() {
 		if relaunched, err := relaunchElevatedIfNeeded(requiresElevationForMode(*showVersion, *testMode, *observeURL != "", len(attributeFiles) > 0, *listProfiles, *cliMode, *autoTuneMode || *autoTuneVNextMode, *installService, *uninstallService, *controlMode, *acceptanceTest)); err != nil {
 			log.Fatalf("Failed to request administrator privileges: %v", err)
@@ -92,8 +97,17 @@ func main() {
 	}
 
 	if *acceptanceTest {
-		runAcceptanceTest()
-		return
+		code := runAcceptanceTest()
+		if err := engine.CleanupExtractedAssets(); err != nil {
+			fmt.Printf("Runtime cleanup: FAIL (%v)\n", err)
+			if code == 0 {
+				code = 6
+			}
+		}
+		if code == 0 && runtime.GOOS == "windows" {
+			fmt.Println(" ALL CHECKS PASSED: KERNEL_RUNTIME_VERIFIED")
+		}
+		os.Exit(code)
 	}
 
 	if *showVersion {
@@ -123,7 +137,7 @@ func main() {
 	}
 
 	if *installService {
-		if err := engine.EnableAutoStart(); err != nil {
+		if err := setAutoStartCLI(true); err != nil {
 			log.Fatalf("Failed to enable auto-start: %v", err)
 		}
 		fmt.Println("✓ Auto-start enabled successfully")
@@ -131,7 +145,7 @@ func main() {
 	}
 
 	if *uninstallService {
-		if err := engine.DisableAutoStart(); err != nil {
+		if err := setAutoStartCLI(false); err != nil {
 			log.Fatalf("Failed to disable auto-start: %v", err)
 		}
 		fmt.Println("✓ Auto-start disabled successfully")
@@ -152,7 +166,9 @@ func main() {
 	}
 
 	if *cliMode || *autoTuneMode || *autoTuneVNextMode {
-		runHeadlessMode(*profileName, *autoTuneMode, *autoTuneVNextMode, *autoTuneVNextTarget, *servicePreset, autoTuneVNextControls, *debugMode, *runDuration)
+		if err := runHeadlessMode(*profileName, *autoTuneMode, *autoTuneVNextMode, *autoTuneVNextTarget, *servicePreset, *applyServiceStrategy, autoTuneVNextControls, *debugMode, *runDuration); err != nil {
+			log.Fatal(err)
+		}
 		return
 	}
 	app := NewApp()
@@ -226,19 +242,19 @@ func requiresElevationForMode(showVersion, testMode, observeMode, attributeMode,
 	return !(showVersion || testMode || observeMode || attributeMode || listProfiles || cliMode || autoTuneMode || installService || uninstallService || controlMode)
 }
 
-func runAcceptanceTest() {
+func runAcceptanceTest() int {
 	fmt.Printf("=== UNBOUND v%s — Elevated WinDivert Kernel Acceptance ===\n", engine.Version)
 
 	if runtime.GOOS != "windows" {
 		fmt.Printf("[SKIP] WinDivert acceptance test is only applicable on Windows (current: %s)\n", runtime.GOOS)
-		os.Exit(0)
+		return 0
 	}
 
 	// 1. Verify elevation
 	hasPriv, err := checkAdminPrivileges()
 	if err != nil || !hasPriv {
 		fmt.Println("Administrator: FAIL (Elevation required. Run from an elevated prompt)")
-		os.Exit(1)
+		return 1
 	}
 	fmt.Println("Administrator: PASS")
 
@@ -246,12 +262,12 @@ func runAcceptanceTest() {
 	assets, err := engine.ExtractAssets()
 	if err != nil {
 		fmt.Printf("Engine assets integrity: FAIL (Extraction failed: %v)\n", err)
-		os.Exit(2)
+		return 2
 	}
 	winwsPath := filepath.Join(assets.BinDir, "winws2.exe")
 	if _, err := os.Stat(winwsPath); err != nil {
 		fmt.Printf("Engine assets integrity: FAIL (winws2.exe not found at %s: %v)\n", winwsPath, err)
-		os.Exit(2)
+		return 2
 	}
 	fmt.Println("Engine assets integrity: PASS")
 
@@ -260,14 +276,14 @@ func runAcceptanceTest() {
 	testFilter, err := engine.GenerateWinDivertFilterForIPs([]net.IP{targetIP}, []int{443}, "tcp")
 	if err != nil {
 		fmt.Printf("Filter construction: FAIL (%v)\n", err)
-		os.Exit(3)
+		return 3
 	}
 
 	// 4. Launch winws2 with official base scripts and candidate desync args
 	runner, err := engine.NewDefaultCandidateRunner()
 	if err != nil {
 		fmt.Printf("Runner initialization: FAIL (%v)\n", err)
-		os.Exit(3)
+		return 3
 	}
 	cand := engine.StrategyCandidate{
 		ID:          "acceptance_cand",
@@ -280,17 +296,9 @@ func runAcceptanceTest() {
 	defer cancel()
 	if err := executeAcceptanceProbe(ctx, runner, cand, testFilter, targetIP); err != nil {
 		fmt.Printf("\nACCEPTANCE FAILED:\nStage: %s\nRoot cause: %v\n", "WinDivert TLS 1.3 packet desync handshake", err)
-		_ = os.Stdout.Sync()
-		_ = os.Stderr.Sync()
-		os.Exit(5)
+		return 5
 	}
-
-	fmt.Println("\n==================================================")
-	fmt.Println(" ALL CHECKS PASSED: KERNEL_RUNTIME_VERIFIED")
-	fmt.Println("==================================================")
-	_ = os.Stdout.Sync()
-	_ = os.Stderr.Sync()
-	os.Exit(0)
+	return 0
 }
 
 func executeAcceptanceProbe(ctx context.Context, runner engine.CandidateRunner, cand engine.StrategyCandidate, testFilter string, targetIP net.IP) error {
@@ -303,8 +311,7 @@ func executeAcceptanceProbe(ctx context.Context, runner engine.CandidateRunner, 
 
 	// Verify exact CAPTURE_READY state
 	if proc.State() != engine.ProcessStateCaptureReady {
-		_ = proc.Stop()
-		return fmt.Errorf("CAPTURE_READY: FAIL (Unexpected process state %v)", proc.State())
+		return errors.Join(fmt.Errorf("CAPTURE_READY: FAIL (Unexpected process state %v)", proc.State()), proc.Stop())
 	}
 	fmt.Println("CAPTURE_READY: PASS")
 	fmt.Printf("Captured remote IP: %s\n", targetIP.String())
@@ -314,15 +321,13 @@ func executeAcceptanceProbe(ctx context.Context, runner engine.CandidateRunner, 
 	ce.PinHost("cloudflare-dns.com", targetIP)
 	probeRes := ce.ProbeTLSVersion(ctx, "cloudflare-dns.com:443", tls.VersionTLS13)
 	if probeRes.Status != engine.StatusPass {
-		_ = proc.Stop()
-		return fmt.Errorf("TLS handshake: FAIL (%s: %s)", probeRes.Status, probeRes.Error)
+		return errors.Join(fmt.Errorf("TLS handshake: FAIL (%s: %s)", probeRes.Status, probeRes.Error), proc.Stop())
 	}
 	fmt.Println("TLS handshake: PASS")
 
 	// Verify candidate process still alive after TLS handshake
 	if !proc.Alive() {
-		_ = proc.Stop()
-		return fmt.Errorf("Candidate alive after TLS: FAIL (Process died during handshake: %v)", proc.WaitErr())
+		return errors.Join(fmt.Errorf("Candidate alive after TLS: FAIL (Process died during handshake: %v)", proc.WaitErr()), proc.Stop())
 	}
 	fmt.Println("Candidate alive after TLS: PASS")
 
@@ -433,11 +438,30 @@ func validateAutoTuneVNextCLIOptions(runAutoTune, runAutoTuneVNext bool, autoTun
 	return nil
 }
 
-func runHeadlessMode(profileName string, runAutoTune, runAutoTuneVNext bool, autoTuneVNextTarget, servicePreset string, autoTuneVNextControls stringList, debugMode bool, runDuration time.Duration) {
+func validateServiceApply(vnext bool, preset, id string, duration time.Duration) error {
+	if id == "" {
+		return nil
+	}
+	if !vnext || strings.TrimSpace(preset) == "" || duration <= 0 {
+		return errors.New("--apply-service-strategy requires --autotune-vnext, --service-preset and a positive --run-duration")
+	}
+	spec, _, err := lookupProductServiceGraphPreset(preset)
+	if err != nil {
+		return err
+	}
+	catalog, err := productionVNextStrategyCatalog(spec.Nodes[0].Host)
+	if err != nil || indexOfCatalogStrategy(catalog, id) < 0 {
+		return errors.New("unknown service strategy ID")
+	}
+	return nil
+}
+
+// Return failures to the caller so cleanup runs before the process exits.
+func runHeadlessMode(profileName string, runAutoTune, runAutoTuneVNext bool, autoTuneVNextTarget, servicePreset, applyServiceStrategy string, autoTuneVNextControls stringList, debugMode bool, runDuration time.Duration) error {
 	attachConsole()
 
 	if err := validateAutoTuneVNextCLIOptions(runAutoTune, runAutoTuneVNext, autoTuneVNextTarget, servicePreset); err != nil {
-		log.Fatal(err)
+		return err
 	}
 
 	fmt.Println("\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
@@ -450,60 +474,57 @@ func runHeadlessMode(profileName string, runAutoTune, runAutoTuneVNext bool, aut
 	if runtime.GOOS != "darwin" {
 		hasPriv, err := checkAdminPrivileges()
 		if err != nil {
-			log.Fatalf("Failed to check privileges: %v", err)
+			return fmt.Errorf("Failed to check privileges: %w", err)
 		}
 		if !hasPriv {
 			if runtime.GOOS == "windows" {
-				log.Fatal("Administrator privileges required. Run as administrator.")
+				return errors.New("Administrator privileges required. Run as administrator.")
 			}
-			log.Fatal("Root privileges required. Re-run with sudo.")
+			return errors.New("Root privileges required. Re-run with sudo.")
 		}
-	}
-
-	// Ensure dynamic lists exist
-	fmt.Println("Checking for updated bypass lists...")
-	if err := engine.EnsureListsExist(); err != nil {
-		fmt.Printf("Warning: Failed to update lists: %v\n", err)
 	}
 
 	manager, assets := newHeadlessManager(debugMode)
 	defer func() { _ = engine.CleanupExtractedAssets() }()
 	if runAutoTuneVNext {
 		svc := newProductVNextService(manager, assets)
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
 		if strings.TrimSpace(servicePreset) != "" {
-			result, err := svc.RunServiceGraph(context.Background(), servicePreset, nil)
+			if applyServiceStrategy != "" {
+				if _, exists, err := loadVNextManagedState(); err != nil || exists {
+					return errors.New("temporary activation requires no saved single-host strategy")
+				}
+				if _, exists, err := loadVNextGraphState(); err != nil || exists {
+					return errors.New("temporary activation requires no saved service strategy")
+				}
+			}
+			result, err := svc.RunServiceGraph(ctx, servicePreset, applyServiceStrategy, nil)
 			if err != nil {
-				log.Fatalf("AutoTune vNext service preset failed: %v", err)
+				return fmt.Errorf("AutoTune vNext service preset failed: %w", err)
 			}
 			if result.Applied {
-				if runDuration > 0 {
-					sigChan := make(chan os.Signal, 1)
-					signal.Notify(sigChan, os.Interrupt, syscall.SIGTERM)
-					timer := time.NewTimer(runDuration)
-					select {
-					case <-sigChan:
-					case <-timer.C:
-					}
-					timer.Stop()
-					signal.Stop(sigChan)
+				timer := time.NewTimer(runDuration)
+				select {
+				case <-ctx.Done():
+				case <-timer.C:
 				}
-				_ = svc.RevertServiceGraph(context.Background())
+				timer.Stop()
+				if err := svc.RevertServiceGraph(context.Background()); err != nil {
+					return fmt.Errorf("ServiceGraph restore failed: %w", err)
+				}
+				result.Applied = false
+				result.Summary = "Временная стратегия отключена, исходное состояние восстановлено."
 			}
-			if err := json.NewEncoder(os.Stdout).Encode(result); err != nil {
-				log.Fatalf("encode AutoTune vNext service graph result: %v", err)
-			}
-			return
+			return writeVNextResult(result.Status, result)
 		}
-		result := svc.Run(context.Background(), AutoTuneVNextRequest{Target: autoTuneVNextTarget, Controls: []string(autoTuneVNextControls)})
-		if err := json.NewEncoder(os.Stdout).Encode(result); err != nil {
-			log.Fatalf("encode AutoTune vNext result: %v", err)
-		}
-		return
+		result := svc.Run(ctx, AutoTuneVNextRequest{Target: autoTuneVNextTarget, Controls: []string(autoTuneVNextControls)})
+		return writeVNextResult(result.Status, result)
 	}
 
 	engineNames := manager.GetEngineNames()
 	if len(engineNames) == 0 {
-		log.Fatalf("No bypass engine is available on %s", runtime.GOOS)
+		return fmt.Errorf("No bypass engine is available on %s", runtime.GOOS)
 	}
 	engineName := engineNames[0]
 
@@ -511,7 +532,7 @@ func runHeadlessMode(profileName string, runAutoTune, runAutoTuneVNext bool, aut
 		fmt.Println("⚡ Running AutoTune benchmark in CLI mode...")
 		provider := providers.NewAutoTuneProvider(assets.BinDir, assets.LuaDir, assets.ListDir, assets.EngineSHA256)
 		if provider == nil {
-			log.Fatalf("No engine provider available for AutoTune on %s", runtime.GOOS)
+			return fmt.Errorf("No engine provider available for AutoTune on %s", runtime.GOOS)
 		}
 		allProfiles := engine.PrepareAutoTuneProfiles(provider, assets.LuaDir)
 		progressFn := func(step, total int, profile string, okCount, totalTargets int, msg string) {
@@ -540,10 +561,14 @@ func runHeadlessMode(profileName string, runAutoTune, runAutoTuneVNext bool, aut
 				"error":                    err.Error(),
 			})
 			fmt.Printf("AUTOTUNE_RESULT_JSON=%s\n", payload)
-			log.Fatalf("AutoTune failed: %v", err)
+			return fmt.Errorf("AutoTune failed: %w", err)
 		}
 		payload, _ := json.Marshal(result)
 		fmt.Printf("AUTOTUNE_RESULT_JSON=%s\n", payload)
+		if result.NoActionNeeded {
+			fmt.Println(result.Explanation)
+			return nil
+		}
 		fmt.Printf("✅ AutoTune completed! Best profile: %s (score: %d)\n", result.ProfileName, result.Score)
 		profileName = result.ProfileName
 	} else if profileName != "" {
@@ -555,7 +580,7 @@ func runHeadlessMode(profileName string, runAutoTune, runAutoTuneVNext bool, aut
 	} else if profileName == "" {
 		profiles := manager.GetProfiles(engineName)
 		if len(profiles) == 0 {
-			log.Fatalf("Engine %q exposes no profiles", engineName)
+			return fmt.Errorf("Engine %q exposes no profiles", engineName)
 		}
 
 		fmt.Println("\nSelect a bypass profile to activate:")
@@ -573,12 +598,16 @@ func runHeadlessMode(profileName string, runAutoTune, runAutoTuneVNext bool, aut
 			fmt.Println("⚡ Starting AutoTune...")
 			provider := providers.NewAutoTuneProvider(assets.BinDir, assets.LuaDir, assets.ListDir, assets.EngineSHA256)
 			if provider == nil {
-				log.Fatalf("No engine provider available for AutoTune on %s", runtime.GOOS)
+				return fmt.Errorf("No engine provider available for AutoTune on %s", runtime.GOOS)
 			}
 			allProfiles := engine.PrepareAutoTuneProfiles(provider, assets.LuaDir)
 			result, err := engine.RunAutoTuneV2WithContext(context.Background(), provider, allProfiles)
 			if err != nil {
-				log.Fatalf("AutoTune failed: %v", err)
+				return fmt.Errorf("AutoTune failed: %w", err)
+			}
+			if result.NoActionNeeded {
+				fmt.Println(result.Explanation)
+				return nil
 			}
 			profileName = result.ProfileName
 		} else {
@@ -603,13 +632,13 @@ func runHeadlessMode(profileName string, runAutoTune, runAutoTuneVNext bool, aut
 
 	hasPriv, err := manager.CheckPrivileges()
 	if err != nil {
-		log.Fatalf("Failed to check privileges: %v", err)
+		return fmt.Errorf("Failed to check privileges: %w", err)
 	}
 	if !hasPriv {
 		if runtime.GOOS == "windows" {
-			log.Fatal("Administrator privileges required. Run as administrator.")
+			return errors.New("Administrator privileges required. Run as administrator.")
 		}
-		log.Fatal("Root privileges required. Re-run with sudo.")
+		return errors.New("Root privileges required. Re-run with sudo.")
 	}
 
 	sigChan := make(chan os.Signal, 1)
@@ -618,7 +647,7 @@ func runHeadlessMode(profileName string, runAutoTune, runAutoTuneVNext bool, aut
 
 	ctx := context.Background()
 	if err := manager.Start(ctx, engineName, profileName); err != nil {
-		log.Fatalf("Failed to start engine: %v", err)
+		return fmt.Errorf("Failed to start engine: %w", err)
 	}
 
 	fmt.Println("✓ Engine started successfully")
@@ -696,7 +725,7 @@ func runHeadlessMode(profileName string, runAutoTune, runAutoTuneVNext bool, aut
 	select {
 	case err := <-stopDone:
 		if err != nil {
-			log.Printf("Error stopping engine: %v", err)
+			return fmt.Errorf("Error stopping engine: %w", err)
 		}
 	case <-time.After(5 * time.Second):
 		log.Printf("Warning: engine stop timed out after 5 seconds, forcing exit")
@@ -704,7 +733,20 @@ func runHeadlessMode(profileName string, runAutoTune, runAutoTuneVNext bool, aut
 	}
 	fmt.Println("✓ Engine stopped")
 	fmt.Println("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
+	return nil
 }
+
+func writeVNextResult(status string, result any) error {
+	if err := json.NewEncoder(os.Stdout).Encode(result); err != nil {
+		return fmt.Errorf("encode AutoTune vNext result: %w", err)
+	}
+	switch autotunevnext.Status(status) {
+	case autotunevnext.StatusLifecycleFailed, autotunevnext.StatusStateRestoreFailed, autotunevnext.StatusPreflightFailed, autotunevnext.StatusCancelled:
+		return fmt.Errorf("AutoTune vNext: %s", status)
+	}
+	return nil
+}
+
 func autoTuneCount(result *engine.AutoTuneResult, get func(*engine.AutoTuneResult) int) int {
 	if result == nil {
 		return 0
@@ -776,29 +818,46 @@ func editBypassListCLI(listName string) {
 	}
 }
 
+func setAutoStartCLI(enabled bool) error {
+	app := NewApp()
+	s, err := app.GetSettings()
+	if err != nil {
+		return err
+	}
+	if s.AutoStart == enabled {
+		return appApplyAutoStart(enabled)
+	}
+	s.AutoStart = enabled
+	return app.SaveSettings(s)
+}
+
 func toggleSecureDNSCLI() {
-	enabled := isSecureDNSEnabledImpl()
-	newState := !enabled
-	if err := setSecureDNSImpl(newState); err != nil {
-		fmt.Printf("❌ Ошибка переключения системного DNS: %v\n", err)
+	app := NewApp()
+	s, err := app.GetSettings()
+	if err == nil {
+		path, pathErr := dnsPath()
+		if pathErr != nil {
+			err = pathErr
+		} else if j, loadErr := loadDNS(path); loadErr != nil {
+			err = loadErr
+		} else if j != nil && !s.SecureDNS {
+			err = app.RecoverDNS()
+		} else {
+			s.SecureDNS = !s.SecureDNS
+			err = app.SaveSettings(s)
+		}
+	}
+	if err != nil {
+		fmt.Printf("Ошибка переключения системного DNS: %v\n", err)
 		return
 	}
-	servers := strings.Join(engine.SecureDNSServers, " / ")
-	if newState {
-		fmt.Printf("✓ Системный DNS (%s) успешно включён!\n", servers)
-	} else {
-		fmt.Println("✓ Системный DNS выключен (возвращены исходные настройки DNS).")
-	}
+	fmt.Println("Системный DNS:", dnsStatusLabel())
 }
 
 func runControlCenterMenu(debugMode bool) {
 	attachConsole()
 	for {
-		servers := strings.Join(engine.SecureDNSServers, " / ")
-		dnsStatus := "отключен"
-		if isSecureDNSEnabledImpl() {
-			dnsStatus = fmt.Sprintf("ВКЛЮЧЁН (системный DNS %s)", servers)
-		}
+		dnsStatus := dnsStatusLabel()
 
 		fmt.Println("\n===================================================")
 		fmt.Printf("  🚀 UNBOUND CONTROL CENTER v%s (%s/%s)\n", engine.Version, runtime.GOOS, runtime.GOARCH)
@@ -811,35 +870,35 @@ func runControlCenterMenu(debugMode bool) {
 		fmt.Println(" [6] Редактировать список YouTube (youtube.txt)")
 		fmt.Println(" [7] Редактировать список Discord (discord.txt)")
 		fmt.Println(" [8] Редактировать список исключений (ipset-exclude.txt)")
-		fmt.Printf(" [9] Переключить системный DNS (%s) [Текущий статус: %s]\n", servers, dnsStatus)
-		fmt.Println(" [10] Проверить конфликты и статус")
+		fmt.Printf(" [9] Переключить системный DNS (%s) [Текущий статус: %s]\n", strings.Join(engine.GetSecureDNSServers(), " / "), dnsStatus)
+		fmt.Println(" [10] Проверить сетевое окружение")
 		fmt.Println(" [11] Очистить кэш Discord")
-		fmt.Println(" [12] Остановить все процессы обхода и сбросить драйверы")
-		fmt.Println(" [13] Выход")
+		fmt.Println(" [12] Выход")
 		fmt.Println("===================================================")
-		fmt.Print("Выберите пункт меню (1-13): ")
+		fmt.Print("Выберите пункт меню (1-12): ")
 
 		var choice string
-		fmt.Scanln(&choice)
+		if _, err := fmt.Scanln(&choice); err != nil && choice == "" {
+			return
+		}
 		choice = strings.TrimSpace(choice)
 
 		switch choice {
-		case "1":
-			runHeadlessMode("", true, false, "", "", nil, debugMode, 0)
-			return
-		case "2":
-			runHeadlessMode("", false, false, "", "", nil, debugMode, 0)
+		case "1", "2":
+			if err := runHeadlessMode("", choice == "1", false, "", "", "", nil, debugMode, 0); err != nil {
+				log.Fatal(err)
+			}
 			return
 		case "3":
 			runTestProbe()
 		case "4":
-			if err := engine.EnableAutoStart(); err != nil {
+			if err := setAutoStartCLI(true); err != nil {
 				fmt.Printf("❌ Ошибка установки автозапуска: %v\n", err)
 			} else {
 				fmt.Println("✓ Автозапуск успешно установлен!")
 			}
 		case "5":
-			if err := engine.DisableAutoStart(); err != nil {
+			if err := setAutoStartCLI(false); err != nil {
 				fmt.Printf("❌ Ошибка удаления автозапуска: %v\n", err)
 			} else {
 				fmt.Println("✓ Автозапуск успешно удалён!")
@@ -855,9 +914,9 @@ func runControlCenterMenu(debugMode bool) {
 		case "10":
 			conflicts := checkConflictsImpl()
 			if len(conflicts) == 0 {
-				fmt.Println("✓ Конфликтующие процессы не обнаружены.")
+				fmt.Println("Известные сетевые инструменты не обнаружены.")
 			} else {
-				fmt.Println("⚠️ Обнаружены конфликты:")
+				fmt.Println("Сетевое окружение (не означает конфликт):")
 				for _, c := range conflicts {
 					fmt.Println("  ", c)
 				}
@@ -873,13 +932,6 @@ func runControlCenterMenu(debugMode bool) {
 				fmt.Println("✓ Кэш Discord очищен!")
 			}
 		case "12":
-			app := NewApp()
-			if err := app.KillWinws2(); err != nil {
-				fmt.Printf("❌ Ошибка остановки процессов: %v\n", err)
-			} else {
-				fmt.Println("✓ Все процессы остановлены и правила сброшены!")
-			}
-		case "13":
 			return
 		default:
 			fmt.Println("Неверный выбор, попробуйте снова.")

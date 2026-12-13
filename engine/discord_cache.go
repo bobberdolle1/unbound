@@ -1,6 +1,8 @@
 package engine
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -23,7 +25,7 @@ type DiscordCacheCleanupResult struct {
 	Failures           []string `json:"failures"`
 	DiscordRunning     bool     `json:"discordRunning"`
 	RunningProcesses   []string `json:"runningProcesses,omitempty"`
-	Status             string   `json:"status"` // "SUCCESS", "PARTIAL", "NO_CACHE_FOUND", "FAILED"
+	Status             string   `json:"status"` // SUCCESS, PARTIAL, NO_CACHE_FOUND, RUNNING, FAILED
 	Message            string   `json:"message"`
 }
 
@@ -35,79 +37,34 @@ var safeCacheSubdirs = []string{
 	"DnsCache",
 }
 
-// ClearDiscordCache preserves backwards compatibility with older callers returning error.
-func ClearDiscordCache() error {
-	res := ClearDiscordCacheStructured()
-	if res.Status == "FAILED" && len(res.Failures) > 0 {
-		return fmt.Errorf("%s", res.Failures[0])
-	}
-	return nil
-}
-
-// IsDiscordRunning returns whether any Discord client processes are currently active.
-func IsDiscordRunning() (bool, []string) {
-	return checkRunningDiscordProcesses()
-}
-
-// CloseDiscordProcesses safely terminates running Discord instances (Stable, PTB, Canary).
-// Uses exact process image matching to avoid collateral process termination.
-func CloseDiscordProcesses(timeout time.Duration) error {
-	logger := GetLogger()
-	running, procs := checkRunningDiscordProcesses()
-	if !running || len(procs) == 0 {
-		return nil
-	}
-
-	logger.Infof("Cache", "[CACHE] Discord processes detected: %v", procs)
-	if timeout <= 0 {
-		timeout = 3 * time.Second
-	}
-
-	if runtime.GOOS == "windows" {
-		candidates := []string{"Discord.exe", "DiscordPTB.exe", "DiscordCanary.exe"}
-		// 1. Attempt graceful close first
-		for _, c := range candidates {
-			cmd := exec.Command("taskkill.exe", "/IM", c)
+// Request a graceful close only for the clients the user agreed to close.
+// Never force-kill a process tree or proceed if a client is still running.
+func requestDiscordClose(processes []string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	for _, name := range processes {
+		var cmd *exec.Cmd
+		if runtime.GOOS == "windows" {
+			cmd = exec.CommandContext(ctx, "taskkill.exe", "/IM", name)
 			cmd.SysProcAttr = GetHiddenSysProcAttr()
-			_ = cmd.Run()
+		} else {
+			cmd = exec.CommandContext(ctx, "pkill", "-TERM", "-x", name)
 		}
-
-		// Wait up to 1.5 seconds for graceful shutdown
-		deadline := time.Now().Add(1500 * time.Millisecond)
-		for time.Now().Before(deadline) {
-			stillRunning, _ := checkRunningDiscordProcesses()
-			if !stillRunning {
-				logger.Info("Cache", "[CACHE] Discord closed gracefully")
-				time.Sleep(500 * time.Millisecond) // settle handle release
-				return nil
-			}
-			time.Sleep(200 * time.Millisecond)
-		}
-
-		// 2. Force termination if still alive
-		logger.Warn("Cache", "[CACHE] graceful shutdown timed out, force terminating Discord process tree")
-		for _, c := range candidates {
-			cmd := exec.Command("taskkill.exe", "/F", "/T", "/IM", c)
-			cmd.SysProcAttr = GetHiddenSysProcAttr()
-			_ = cmd.Run()
-		}
-	} else {
-		// Unix: kill -TERM then kill -KILL
-		pkillCmd := exec.Command("pkill", "-x", "discord")
-		_ = pkillCmd.Run()
-		time.Sleep(1 * time.Second)
-		if stillRunning, _ := checkRunningDiscordProcesses(); stillRunning {
-			_ = exec.Command("pkill", "-9", "-x", "discord").Run()
+		if err := cmd.Run(); err != nil {
+			return err
 		}
 	}
-
-	time.Sleep(800 * time.Millisecond) // allow OS file handles to release
-	stillRunning, remaining := checkRunningDiscordProcesses()
-	if stillRunning {
-		return fmt.Errorf("some Discord processes could not be terminated: %v", remaining)
+	for {
+		running, err := discordProcesses()
+		if err != nil || len(running) == 0 {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(200 * time.Millisecond):
+		}
 	}
-	logger.Info("Cache", "[CACHE] all Discord processes stopped successfully")
-	return nil
 }
 
 // isPathWithinSafeDiscordBoundary validates that the candidate deletion path strictly
@@ -157,17 +114,16 @@ func isPathWithinSafeDiscordBoundary(candidatePath string, knownRoots map[string
 		return false
 	}
 
-	// Verify directory is not an external reparse point / junction leading outside Discord root
-	if lstat, err := os.Lstat(absPath); err == nil {
-		if lstat.Mode()&os.ModeSymlink != 0 {
-			// Target is a symlink: evaluate destination
-			evalTarget, err := filepath.EvalSymlinks(absPath)
-			if err != nil || !strings.HasPrefix(strings.ToLower(evalTarget), strings.ToLower(parent)) {
-				return false
-			}
+	// A symlink in the application root could redirect Cache to another app.
+	for _, dir := range []string{parent, absPath} {
+		info, err := os.Lstat(dir)
+		if err != nil && !os.IsNotExist(err) {
+			return false
+		}
+		if err == nil && (!info.IsDir() || info.Mode()&os.ModeSymlink != 0) {
+			return false
 		}
 	}
-
 	return true
 }
 
@@ -187,20 +143,23 @@ func ClearDiscordCacheWithOptions(closeIfRunning bool) *DiscordCacheCleanupResul
 		Failures:           make([]string, 0),
 	}
 
-	// 1. Detect running Discord processes
-	running, procs := checkRunningDiscordProcesses()
-	result.DiscordRunning = running
+	procs, err := discordProcesses()
 	result.RunningProcesses = procs
-
-	if running && closeIfRunning {
-		logger.Info("Cache", "[CACHE] user requested Discord termination for full cache cleanup")
-		if err := CloseDiscordProcesses(3 * time.Second); err != nil {
-			logger.Warnf("Cache", "[CACHE] close Discord warning: %v", err)
-		}
-		// Re-check running state
-		runningAfter, procsAfter := checkRunningDiscordProcesses()
-		result.DiscordRunning = runningAfter
-		result.RunningProcesses = procsAfter
+	result.DiscordRunning = len(procs) > 0
+	if err == nil && result.DiscordRunning && !closeIfRunning {
+		result.Status = "RUNNING"
+		result.Message = "Сначала закройте Discord и повторите очистку."
+		return result
+	}
+	if err == nil && result.DiscordRunning {
+		err = requestDiscordClose(procs)
+		result.DiscordRunning = err != nil
+	}
+	if err != nil {
+		result.Status = "FAILED"
+		result.Message = "Не удалось подтвердить, что Discord закрыт. Кэш не изменён."
+		result.Failures = append(result.Failures, err.Error())
+		return result
 	}
 
 	// 2. Discover Discord installation roots
@@ -258,8 +217,9 @@ func ClearDiscordCacheWithOptions(closeIfRunning bool) *DiscordCacheCleanupResul
 	var totalAfter int64
 	for _, dir := range existingCacheDirs {
 		if stat, err := os.Stat(dir); err == nil && stat.IsDir() {
-			bytes, _ := computeDirSize(dir)
+			bytes, remaining := computeDirSize(dir)
 			totalAfter += bytes
+			fileCount -= remaining
 		}
 	}
 	result.BytesAfter = totalAfter
@@ -267,30 +227,20 @@ func ClearDiscordCacheWithOptions(closeIfRunning bool) *DiscordCacheCleanupResul
 	if result.BytesFreed < 0 {
 		result.BytesFreed = 0
 	}
-	result.FilesRemoved = fileCount
+	result.FilesRemoved = max(0, fileCount)
 
 	// 6. Compute status and human-readable message
 	freedStr := formatBytes(result.BytesFreed)
 
-	if result.DiscordRunning {
-		if len(result.Failures) > 0 {
-			result.Status = "PARTIAL"
-			result.Message = fmt.Sprintf("Discord запущен. Часть файлов кэша занята процессом (%s освобождено). Закройте Discord и повторите очистку.", freedStr)
-		} else {
-			result.Status = "SUCCESS"
-			result.Message = fmt.Sprintf("Кэш Discord очищен. Освобождено %s (Discord работает в фоне).", freedStr)
-		}
+	if len(result.Failures) == 0 {
+		result.Status = "SUCCESS"
+		result.Message = fmt.Sprintf("Кэш Discord успешно очищен. Освобождено %s.", freedStr)
+	} else if result.BytesFreed > 0 {
+		result.Status = "PARTIAL"
+		result.Message = fmt.Sprintf("Кэш очищен частично (%s освобождено; %d папок заблокировано).", freedStr, len(result.Failures))
 	} else {
-		if len(result.Failures) == 0 {
-			result.Status = "SUCCESS"
-			result.Message = fmt.Sprintf("Кэш Discord успешно очищен. Освобождено %s.", freedStr)
-		} else if result.BytesFreed > 0 {
-			result.Status = "PARTIAL"
-			result.Message = fmt.Sprintf("Кэш очищен частично (%s освобождено; %d папок заблокировано).", freedStr, len(result.Failures))
-		} else {
-			result.Status = "FAILED"
-			result.Message = fmt.Sprintf("Не удалось очистить кэш Discord (%d ошибок доступа).", len(result.Failures))
-		}
+		result.Status = "FAILED"
+		result.Message = fmt.Sprintf("Не удалось очистить кэш Discord (%d ошибок доступа).", len(result.Failures))
 	}
 
 	return result
@@ -327,36 +277,43 @@ func getDiscordInstallationRoots() map[string]string {
 	return roots
 }
 
-func checkRunningDiscordProcesses() (bool, []string) {
-	var procs []string
-
+var discordProcesses = func() ([]string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	var cmd *exec.Cmd
 	if runtime.GOOS == "windows" {
-		cmd := exec.Command("tasklist.exe")
+		cmd = exec.CommandContext(ctx, "tasklist.exe", "/NH")
 		cmd.SysProcAttr = GetHiddenSysProcAttr()
-		out, err := cmd.Output()
-		if err == nil {
-			outStr := strings.ToLower(string(out))
-			candidates := []string{"discord.exe", "discordptb.exe", "discordcanary.exe"}
-			for _, c := range candidates {
-				if strings.Contains(outStr, c) {
-					procs = append(procs, c)
-				}
-			}
-		}
 	} else {
-		cmd := exec.Command("pgrep", "-l", "discord")
-		out, err := cmd.Output()
-		if err == nil && len(out) > 0 {
-			lines := strings.Split(strings.TrimSpace(string(out)), "\n")
-			for _, l := range lines {
-				if l != "" {
-					procs = append(procs, strings.TrimSpace(l))
-				}
+		cmd = exec.CommandContext(ctx, "ps", "-A", "-o", "comm=")
+	}
+	out, err := cmd.Output()
+	if err != nil {
+		return nil, err
+	}
+	if len(out) == 0 {
+		return nil, errors.New("empty process list")
+	}
+	seen := map[string]bool{}
+	var procs []string
+	for line := range strings.SplitSeq(string(out), "\n") {
+		name := filepath.Base(strings.TrimSpace(line))
+		if runtime.GOOS == "windows" {
+			fields := strings.Fields(line)
+			if len(fields) < 2 {
+				continue
+			}
+			name = fields[0]
+		}
+		switch strings.ToLower(name) {
+		case "discord.exe", "discordptb.exe", "discordcanary.exe", "discord", "discordptb", "discordcanary":
+			if !seen[name] {
+				procs = append(procs, name)
+				seen[name] = true
 			}
 		}
 	}
-
-	return len(procs) > 0, procs
+	return procs, nil
 }
 
 func computeDirSize(dir string) (int64, int) {

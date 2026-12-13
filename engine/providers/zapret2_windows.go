@@ -18,21 +18,8 @@ import (
 	"time"
 
 	"golang.org/x/sys/windows"
-	"unbound/engine/internal/configdir"
+	"unbound/engine/customlua"
 )
-
-const (
-	configDirName    = "Unbound"
-	customScriptName = "custom_profile.lua"
-)
-
-func getCustomScriptPath() (string, error) {
-	configPath, err := configdir.GetConfigDir()
-	if err != nil {
-		return "", err
-	}
-	return filepath.Join(configPath, customScriptName), nil
-}
 
 type Zapret2WindowsProvider struct {
 	status               Status
@@ -47,11 +34,9 @@ type Zapret2WindowsProvider struct {
 	killedManually       bool
 	binPath              string
 	luaDir               string
-	listDir              string
 	expectedEngineSHA256 string
 	currentProfile       string
 	debugMode            bool
-	gameFilter           bool
 	profileMap           map[string][]string
 	profileNames         []string
 	onStatusChange       func(Status)
@@ -60,10 +45,11 @@ type Zapret2WindowsProvider struct {
 	logFilePath          string
 	engineReady          chan bool
 	commandFactory       func(string, ...string) *exec.Cmd
+	startWinDivert       func(*exec.Cmd, time.Duration) (func() error, error)
+	cleanupErr           error
 	pidAlive             func(int) bool
-	terminateTree        func(int) error
+	terminateProcess     func(*os.Process) error
 	stopTimeout          time.Duration
-	syncHostlists        func() error
 	checkPrivileges      func() (bool, error)
 	versionProbe         func(string) string
 }
@@ -119,7 +105,7 @@ func (e *Zapret2WindowsProvider) setStoppedLocked(operation string) {
 	}
 }
 
-func NewZapret2WindowsProvider(binPath, luaDir, listDir, expectedEngineSHA256 string, debugMode bool, gameFilter bool) *Zapret2WindowsProvider {
+func NewZapret2WindowsProvider(binPath, luaDir, expectedEngineSHA256 string, debugMode bool) *Zapret2WindowsProvider {
 	InitLogger()
 
 	logPath := filepath.Join(os.TempDir(), "unbound_debug.log")
@@ -132,20 +118,18 @@ func NewZapret2WindowsProvider(binPath, luaDir, listDir, expectedEngineSHA256 st
 		status:               StatusStopped,
 		binPath:              binPath,
 		luaDir:               luaDir,
-		listDir:              listDir,
 		expectedEngineSHA256: strings.ToLower(expectedEngineSHA256),
 		debugMode:            debugMode,
-		gameFilter:           gameFilter,
 		profileMap:           make(map[string][]string),
 		logs:                 []string{"Zapret 2 Engine (Windows) initialized."},
 		logFile:              logFile,
 		logFilePath:          logPath,
 		engineReady:          make(chan bool, 1),
 		commandFactory:       exec.Command,
+		startWinDivert:       StartWinDivert,
 		pidAlive:             isWindowsPIDAlive,
-		terminateTree:        terminateWindowsProcessTree,
+		terminateProcess:     (*os.Process).Kill,
 		stopTimeout:          4 * time.Second,
-		syncHostlists:        SyncHostlists,
 		versionProbe:         engineVersion,
 	}
 	provider.checkPrivileges = provider.CheckPrivileges
@@ -204,12 +188,12 @@ func (e *Zapret2WindowsProvider) GetProfiles() []string {
 	defer e.mu.Unlock()
 	names := make([]string, len(e.profileNames))
 	copy(names, e.profileNames)
-	return append(names, "Custom Profile")
+	return append(names, customlua.Profile)
 }
 
-func (e *Zapret2WindowsProvider) getProfileArgsLocked(profileName string) ([]string, error) {
+func (e *Zapret2WindowsProvider) getProfileArgsLocked(profileName, script string) ([]string, error) {
 	profileArgs, exists := e.profileMap[profileName]
-	if !exists && profileName != "Custom Profile" {
+	if !exists && profileName != customlua.Profile {
 		return nil, fmt.Errorf("profile not found: %s", profileName)
 	}
 
@@ -259,14 +243,11 @@ func (e *Zapret2WindowsProvider) getProfileArgsLocked(profileName string) ([]str
 	// REMOVED: Global hostlist/ipset causes profile 0 to match everything
 	// Now using --hostlist-auto in individual profiles for dynamic detection
 
-	if profileName == "Custom Profile" {
-		customScriptPath, err := getCustomScriptPath()
-		if err != nil {
-			return nil, fmt.Errorf("resolve custom profile: %w", err)
+	if profileName == customlua.Profile {
+		if script == "" {
+			return nil, errors.New("Custom Profile: сначала сохраните Lua в конструкторе")
 		}
-		absCustomScript, _ := filepath.Abs(customScriptPath)
-		customScriptSlash := filepath.ToSlash(absCustomScript)
-		args = append(args, "--lua-init=@"+customScriptSlash)
+		args = append(args, "--lua-init=@"+filepath.ToSlash(script))
 		args = append(args, "--filter-tcp=443", "--out-range=-d10", "--payload=tls_client_hello", "--lua-desync=multisplit:pos=1")
 	} else {
 		args = append(args, profileArgs...)
@@ -280,10 +261,8 @@ func (e *Zapret2WindowsProvider) Start(ctx context.Context, profileName string) 
 		return err
 	}
 
-	// Serialize full start/stop cycles. Concurrency safety: e.mu guards the
-	// state fields, but it is dropped while SyncHostlists performs network
-	// I/O below — without startStopMu two concurrent Starts could both pass
-	// the ownership check and spawn two winws2.exe processes.
+	// Switching profiles releases e.mu while stopping the owned child.
+	// Serialize the entire cycle so two starts cannot both claim ownership.
 	e.startStopMu.Lock()
 	defer e.startStopMu.Unlock()
 
@@ -294,8 +273,35 @@ func (e *Zapret2WindowsProvider) Start(ctx context.Context, profileName string) 
 		return fmt.Errorf("administrator privileges required")
 	}
 
-	if e.ownedPID > 0 && e.pidAlive(e.ownedPID) {
-		if e.status == StatusRunning && e.currentProfile == profileName {
+	var script string
+	if profileName == customlua.Profile {
+		// Freeze the validated bytes in the private runtime before stopping a
+		// working profile. The editable file may change before launch.
+		data, err := customlua.LoadValidated()
+		if err != nil {
+			e.mu.Unlock()
+			return err
+		}
+		script, err = customlua.Stage(e.luaDir, data)
+		if err != nil {
+			e.mu.Unlock()
+			return err
+		}
+		defer func() {
+			if script != "" {
+				_ = os.Remove(script)
+			}
+		}()
+	}
+	args, err := e.getProfileArgsLocked(profileName, script)
+	if err != nil {
+		e.mu.Unlock()
+		return err
+	}
+
+	// A dead PID does not imply the reaper has released the driver yet.
+	if e.cmd != nil {
+		if e.status == StatusRunning && e.currentProfile == profileName && e.pidAlive(e.ownedPID) {
 			e.mu.Unlock()
 			return nil
 		}
@@ -305,39 +311,13 @@ func (e *Zapret2WindowsProvider) Start(ctx context.Context, profileName string) 
 			return fmt.Errorf("stop owned profile %q before start %q: %w", oldProfile, profileName, err)
 		}
 		e.mu.Lock()
-	} else if e.cmd != nil || e.processDone != nil || e.ownedPID != 0 || e.currentProfile != "" {
-		e.setStoppedLocked("start-reconcile")
 	}
-
-	args, err := e.getProfileArgsLocked(profileName)
-	if err != nil {
-		e.mu.Unlock()
-		return err
-	}
-	e.mu.Unlock()
-
-	// Sync hostlist files from remote sources with fallback. Runs outside
-	// e.mu so Stop()/GetStatus() are never blocked behind network timeouts.
-	if err := e.syncHostlists(); err != nil {
-		e.addLog(fmt.Sprintf("Предупреждение синхронизации списков: %v", err))
-	}
+	defer e.mu.Unlock()
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-
-	e.mu.Lock()
-	defer e.mu.Unlock()
 	e.killedManually = false
 
-	if e.ownedPID > 0 && e.pidAlive(e.ownedPID) {
-		if e.status == StatusRunning && e.currentProfile == profileName {
-			return nil
-		}
-		return fmt.Errorf("owned process PID %d is still alive while starting profile %q", e.ownedPID, profileName)
-	}
-	if e.cmd != nil || e.processDone != nil || e.ownedPID != 0 || e.currentProfile != "" {
-		e.setStoppedLocked("start-reconcile")
-	}
 	e.drainEngineReady()
 
 	winwsPath := filepath.Join(e.binPath, "winws2.exe")
@@ -379,10 +359,14 @@ func (e *Zapret2WindowsProvider) Start(ctx context.Context, profileName string) 
 	}
 
 	e.setStatusLocked(StatusStarting)
-	if err := cmd.Start(); err != nil {
+	cleanupDriver, err := e.startWinDivert(cmd, e.stopTimeout/2)
+	if err != nil {
+		_ = stdout.Close()
+		_ = stderr.Close()
 		e.setStatusLocked(StatusError)
 		return err
 	}
+	e.cleanupErr = nil
 	startedPID := cmd.Process.Pid
 	processDone := make(chan struct{})
 	e.cmd = cmd
@@ -406,16 +390,25 @@ func (e *Zapret2WindowsProvider) Start(ctx context.Context, profileName string) 
 		e.streamLogs(stderr, "STDERR")
 	}()
 
-	go func(cmd *exec.Cmd, pid int, done chan struct{}) {
+	go func(cmd *exec.Cmd, pid int, done chan struct{}, scriptPath string) {
 		defer close(done)
+		if scriptPath != "" {
+			defer os.Remove(scriptPath)
+		}
 		e.mu.Lock()
 		e.logLifecycleLocked("wait", fmt.Sprintf("enter pid=%d", pid))
 		e.mu.Unlock()
 		waitErr := cmd.Wait()
 		wg.Wait()
+		cleanupErr := cleanupDriver()
 		e.mu.Lock()
 		defer e.mu.Unlock()
 		if e.cmd == cmd && e.ownedPID == pid && e.currentProfile == profileName {
+			if cleanupErr != nil {
+				e.cleanupErr = fmt.Errorf("WinDivert cleanup after winws2 PID %d: %w", pid, cleanupErr)
+				e.addLog("[ERROR] " + e.cleanupErr.Error())
+				WriteLog(e.cleanupErr.Error())
+			}
 			exitCode := 0
 			reason := "exited normally"
 			if waitErr != nil {
@@ -438,7 +431,8 @@ func (e *Zapret2WindowsProvider) Start(ctx context.Context, profileName string) 
 			e.setStoppedLocked("wait")
 		}
 		e.logLifecycleLocked("wait", fmt.Sprintf("exit pid=%d", pid))
-	}(cmd, startedPID, processDone)
+	}(cmd, startedPID, processDone, script)
+	script = "" // The process reaper now owns cleanup.
 
 	return nil
 }
@@ -501,11 +495,6 @@ func (e *Zapret2WindowsProvider) Stop() error {
 	return e.stopLocked()
 }
 
-// stopLocked performs the actual termination. Callers must already hold
-// startStopMu (Stop) or be inside Start, which holds it for the whole
-// start/stop cycle. killedManually tells the Wait goroutine whether the exit
-// was user-requested (taskkill produces a non-zero exit code that would
-// otherwise read as a crash).
 func isWindowsPIDAlive(pid int) bool {
 	if pid <= 0 {
 		return false
@@ -522,12 +511,8 @@ func isWindowsPIDAlive(pid int) bool {
 	return exitCode == 259 // STILL_ACTIVE
 }
 
-func terminateWindowsProcessTree(pid int) error {
-	killCmd := exec.Command("taskkill.exe", "/F", "/T", "/PID", fmt.Sprintf("%d", pid))
-	killCmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000}
-	return killCmd.Run()
-}
-
+// stopLocked holds startStopMu. Terminate through the handle returned by Start,
+// never by image name or a potentially recycled PID. WinDivert is shared.
 func (e *Zapret2WindowsProvider) stopLocked() error {
 	e.mu.Lock()
 	e.lifecycleOperation++
@@ -538,8 +523,9 @@ func (e *Zapret2WindowsProvider) stopLocked() error {
 	pid := e.ownedPID
 	if cmd == nil || cmd.Process == nil {
 		e.setStoppedLocked(operation)
+		err := e.cleanupErr
 		e.mu.Unlock()
-		return nil
+		return err
 	}
 	e.killedManually = true
 	e.drainEngineReady()
@@ -547,7 +533,7 @@ func (e *Zapret2WindowsProvider) stopLocked() error {
 	e.logLifecycleLocked(operation, fmt.Sprintf("transition=STOPPING pid=%d", pid))
 	e.mu.Unlock()
 
-	if killErr := e.terminateTree(pid); killErr != nil && e.pidAlive(pid) {
+	if killErr := e.terminateProcess(cmd.Process); killErr != nil && !errors.Is(killErr, os.ErrProcessDone) && e.pidAlive(pid) {
 		e.mu.Lock()
 		e.setStatusLocked(StatusError)
 		e.logLifecycleLocked(operation, fmt.Sprintf("terminate-error=%v", killErr))
@@ -567,18 +553,6 @@ func (e *Zapret2WindowsProvider) stopLocked() error {
 		return fmt.Errorf("owned process PID %d did not complete its reaper within %s", pid, e.stopTimeout)
 	}
 
-	if e.pidAlive(pid) {
-		e.mu.Lock()
-		e.setStatusLocked(StatusError)
-		e.logLifecycleLocked(operation, fmt.Sprintf("pid-still-alive=%d", pid))
-		e.mu.Unlock()
-		return fmt.Errorf("owned process PID %d remained alive after reaper completion", pid)
-	}
-
-	scCmd := exec.Command("sc", "stop", "WinDivert")
-	scCmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000}
-	_ = scCmd.Run()
-
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.status != StatusStopped || e.cmd != nil || e.currentProfile != "" || e.ownedPID != 0 {
@@ -592,7 +566,7 @@ func (e *Zapret2WindowsProvider) stopLocked() error {
 		e.logFile = nil
 	}
 	e.logLifecycleLocked(operation, "exit")
-	return nil
+	return e.cleanupErr
 }
 
 func (e *Zapret2WindowsProvider) GetStatus() Status {

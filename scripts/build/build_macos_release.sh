@@ -102,6 +102,8 @@ WORK="$(mktemp -d)"
 APP="$WORK/Unbound.app"
 ditto "$RAW_APP" "$APP"
 unsafe_xattrs "$APP"
+mkdir -p "$APP/Contents/Resources"
+cp "$ROOT/engine/third_party/GOLUA_LICENSE.txt" "$APP/Contents/Resources/"
 codesign --force --deep --options runtime \
   --entitlements "$ROOT/build/darwin/entitlements.plist" --sign - "$APP"
 codesign --verify --deep --strict --verbose=2 "$APP"
@@ -112,13 +114,13 @@ mkdir -p "$BUNDLE"
 ditto "$APP" "$BUNDLE/Unbound.app"
 unsafe_xattrs "$BUNDLE/Unbound.app"
 cp "$ROOT/README.md" "$ROOT/LICENSE" "$BUNDLE/"
-cp "$ROOT/engine/third_party/ZAPRET_LICENSE.txt" "$BUNDLE/"
+cp "$ROOT/engine/third_party/ZAPRET_LICENSE.txt" "$ROOT/engine/third_party/GOLUA_LICENSE.txt" "$BUNDLE/"
 cp "$ROOT/engine/ENGINE_PROVENANCE.json" "$BUNDLE/"
 cp "$ROOT/scripts/control_macOS/"*.command "$BUNDLE/"
 chmod +x "$BUNDLE/"*.command
 (
   cd "$BUNDLE"
-  shasum -a 256 README.md LICENSE ZAPRET_LICENSE.txt ENGINE_PROVENANCE.json \
+  shasum -a 256 README.md LICENSE ZAPRET_LICENSE.txt GOLUA_LICENSE.txt ENGINE_PROVENANCE.json \
     *.command > BUNDLE_SHA256SUMS.txt
 )
 ditto -c -k --keepParent "$BUNDLE" "$DIST/$NAME.zip"
@@ -129,7 +131,7 @@ unsafe_xattrs "$DMG_STAGE/Unbound.app"
 ln -s /Applications "$DMG_STAGE/Applications"
 hdiutil create -volname UNBOUND -srcfolder "$DMG_STAGE" -ov -format UDZO "$DIST/$NAME.dmg"
 
-"$ROOT/scripts/build/build_pkg.sh" "$APP" "$DIST/unbound-v${VERSION}-macOS-Installer.pkg" "$VERSION"
+bash "$ROOT/scripts/build/build_pkg.sh" "$APP" "$DIST/unbound-v${VERSION}-macOS-Installer.pkg" "$VERSION"
 
 SMOKE="$(mktemp -d)"
 ditto -x -k "$DIST/$NAME.zip" "$SMOKE"
@@ -145,6 +147,7 @@ case " $ARCHS " in
   *) echo "Universal macOS binary missing arm64 slice (got: $ARCHS)" >&2; exit 1 ;;
 esac
 test -f "$SMOKE/$NAME/ZAPRET_LICENSE.txt"
+test -f "$SMOKE/$NAME/GOLUA_LICENSE.txt"
 codesign --verify --deep --strict --verbose=2 "$SMOKE_APP"
 "$SMOKE_APP/Contents/MacOS/Unbound" --version | grep -F "$VERSION"
 
@@ -153,6 +156,6 @@ rmdir "$PKG_SMOKE"
 pkgutil --expand-full "$DIST/unbound-v${VERSION}-macOS-Installer.pkg" "$PKG_SMOKE"
 (
   cd "$DIST"
-  shasum -a 256 *.zip *.dmg *.pkg > SHA256SUMS.txt
+  shasum -a 256 "$NAME.zip" "$NAME.dmg" "unbound-v${VERSION}-macOS-Installer.pkg" > SHA256SUMS.txt
 )
 printf 'macOS release artifacts verified in %s\n' "$DIST"

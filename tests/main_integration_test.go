@@ -60,7 +60,7 @@ func TestProviderInitialization(t *testing.T) {
 		t.Fatalf("Failed to extract assets: %v", err)
 	}
 
-	provider := providers.NewZapret2WindowsProvider(assets.BinDir, assets.LuaDir, assets.ListDir, assets.EngineSHA256, false, true)
+	provider := providers.NewZapret2WindowsProvider(assets.BinDir, assets.LuaDir, assets.EngineSHA256, false)
 
 	if provider.Name() != "Zapret 2 (winws)" {
 		t.Errorf("Expected provider name 'Zapret 2 (winws)', got '%s'", provider.Name())
@@ -87,7 +87,7 @@ func TestPrivilegeCheck(t *testing.T) {
 		t.Fatalf("Failed to extract assets: %v", err)
 	}
 
-	provider := providers.NewZapret2WindowsProvider(assets.BinDir, assets.LuaDir, assets.ListDir, assets.EngineSHA256, false, true)
+	provider := providers.NewZapret2WindowsProvider(assets.BinDir, assets.LuaDir, assets.EngineSHA256, false)
 	hasPriv, err := provider.CheckPrivileges()
 
 	if err != nil {
@@ -135,7 +135,7 @@ func TestEngineStartStop(t *testing.T) {
 		t.Fatalf("Failed to extract assets: %v", err)
 	}
 
-	provider := providers.NewZapret2WindowsProvider(assets.BinDir, assets.LuaDir, assets.ListDir, assets.EngineSHA256, false, true)
+	provider := providers.NewZapret2WindowsProvider(assets.BinDir, assets.LuaDir, assets.EngineSHA256, false)
 	catalog := engine.RegisterWindowsProfileCatalog(provider, assets.LuaDir)
 	if len(catalog) == 0 {
 		t.Fatal("Windows profile catalog is empty")
@@ -184,7 +184,7 @@ func TestProviderManager(t *testing.T) {
 		t.Fatalf("Failed to extract assets: %v", err)
 	}
 
-	provider := providers.NewZapret2WindowsProvider(assets.BinDir, assets.LuaDir, assets.ListDir, assets.EngineSHA256, false, true)
+	provider := providers.NewZapret2WindowsProvider(assets.BinDir, assets.LuaDir, assets.EngineSHA256, false)
 	manager.Register(provider)
 
 	engines := manager.GetEngineNames()

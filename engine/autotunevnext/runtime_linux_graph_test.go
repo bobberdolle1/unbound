@@ -11,13 +11,15 @@ package autotunevnext
 
 import (
 	"context"
+	"errors"
 	"net"
 	"strings"
 	"testing"
-	"unbound/engine"
 
+	"unbound/engine"
 	"unbound/engine/backendcap"
 	"unbound/engine/observatory"
+	"unbound/engine/providers"
 	"unbound/engine/strategyir"
 )
 
@@ -211,12 +213,30 @@ func TestLinuxGraphSpecProjectionPreservesAddresses(t *testing.T) {
 
 // The real executor must own a runtime for its lifetime, not build one per call.
 func TestLinuxGraphExecutorOwnsItsRuntime(t *testing.T) {
-	lin, err := NewLinuxGraphExecutor(RuntimeOptions{Assets: &engine.AssetPaths{BinDir: t.TempDir()}})
+	provider := &linuxRuntimeProvider{status: providers.StatusRunning, profile: "original"}
+	exec, err := NewLinuxGraphExecutor(RuntimeOptions{Provider: provider, Assets: &engine.AssetPaths{}})
 	if err != nil {
-		t.Skipf("linux runtime unavailable on this host: %v", err)
+		t.Fatal(err)
 	}
-	if lin.runtime == nil {
-		t.Fatal("linux graph executor must own a runtime for its lifetime")
+	ctx := context.Background()
+	snapshot, err := exec.Snapshot(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := exec.EstablishDirect(ctx, snapshot); err != nil {
+		t.Fatal(err)
+	}
+	if provider.status != providers.StatusStopped {
+		t.Fatal("original provider still running")
+	}
+	if err := exec.Restore(ctx, snapshot); err != nil {
+		t.Fatal(err)
+	}
+	if err := exec.VerifyRestored(ctx, snapshot); err != nil {
+		t.Fatal(err)
+	}
+	if provider.status != providers.StatusRunning || provider.profile != "original" {
+		t.Fatal("graph restore lost the original profile")
 	}
 }
 
@@ -263,33 +283,56 @@ func TestLinuxNFTRuleSemanticsRejectsExtraAddress(t *testing.T) {
 	}
 }
 
-// Deactivate must actually reach the runtime. LinuxRuntime.Deactivate resolves
-// the owned process and its nft table through e.active, so an executor that
-// cleared that pointer first turned every teardown into a no-op and left a live
-// nfqws2 and a live nft table on the machine.
 func TestLinuxGraphDeactivateReachesRuntime(t *testing.T) {
-	runtime := &LinuxRuntime{}
-	exec := &LinuxGraphExecutor{runtime: runtime, proc: &linuxCandidate{}}
-
-	// Model a runtime whose Deactivate refuses to run without a live activation.
-	// The executor must therefore not clear the pointer before delegating.
-	sawActive := false
-	runtime.mu.Lock()
-	runtime.active = exec.proc
-	runtime.mu.Unlock()
-
-	// The delegate reads e.active; assert it is still set at delegate time by
-	// checking the executor's own bookkeeping is cleared only afterwards.
-	if err := exec.Deactivate(context.Background()); err != nil {
-		t.Fatalf("deactivate: %v", err)
-	}
-	runtime.mu.Lock()
-	sawActive = runtime.active == nil
-	runtime.mu.Unlock()
-	if !sawActive {
-		t.Fatal("the runtime must have consumed the activation during Deactivate")
-	}
-	if exec.proc != nil || exec.table != "" {
-		t.Fatalf("executor must clear its own bookkeeping: proc=%v table=%q", exec.proc, exec.table)
+	for _, mode := range []string{"nft", "iptables"} {
+		t.Run(mode, func(t *testing.T) {
+			var deletes, audits int
+			runner := &linuxRunnerStub{runFn: func(_ string, args []string) (string, error) {
+				cmd := " " + strings.Join(args, " ") + " "
+				if strings.Contains(cmd, " delete table ") || strings.Contains(cmd, " -D ") {
+					deletes++
+					if deletes == 1 {
+						return "", errors.New("delete failed")
+					}
+					return "", nil
+				}
+				audits++
+				if audits == 1 {
+					return "", errors.New("audit unavailable")
+				}
+				if mode == "iptables" {
+					return "", linuxTestExitError(1)
+				}
+				return "", nil
+			}}
+			rt := testLinuxRuntime(t, runner)
+			rt.active = closedLinuxCandidate(ownedLinuxSpec())
+			rt.active.mode = mode
+			exec := &LinuxGraphExecutor{runtime: rt}
+			ctx := context.Background()
+			for _, failure := range []string{"delete", "audit"} {
+				if err := exec.Deactivate(ctx); err == nil {
+					t.Fatalf("%s failure passed", failure)
+				}
+				if _, err := exec.Snapshot(ctx); err == nil {
+					t.Fatalf("allowed a new experiment after %s failure", failure)
+				}
+				if err := exec.CommitGraph(ServiceGraphActivation{}); err == nil {
+					t.Fatal("committed a graph pending cleanup")
+				}
+			}
+			if err := exec.Deactivate(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := exec.Snapshot(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if err := exec.Deactivate(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if deletes != 2 || audits != 2 {
+				t.Fatalf("expected a single retry of each failed step, got %d deletes and %d audits", deletes, audits)
+			}
+		})
 	}
 }

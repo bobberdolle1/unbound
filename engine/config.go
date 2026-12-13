@@ -2,31 +2,20 @@ package engine
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"sync"
 
+	"unbound/engine/customlua"
 	"unbound/engine/internal/configdir"
 )
 
 var settingsMu sync.Mutex
 
 const (
-	ConfigDirName      = "Unbound"
-	CustomScriptName   = "custom_profile.lua"
-	SettingsFileName   = "settings.json"
-	DefaultLuaTemplate = `-- Custom Zapret Lua Bypass Strategy
--- Enter your custom DPI bypass logic here
--- This script will be loaded with --lua flag when "Custom Profile" is selected
---
--- Example structure:
--- if packet_type == "tls_client_hello" then
---     return "fake", "split:pos=1"
--- end
---
--- Refer to zapret-lib.lua and zapret-antidpi.lua for available functions
-
-`
+	ConfigDirName    = "Unbound"
+	SettingsFileName = "settings.json"
 )
 
 // SetConfigDirForTest overrides the config directory during tests.
@@ -38,41 +27,33 @@ func GetConfigDir() (string, error) {
 	return configdir.GetConfigDir()
 }
 
-func GetCustomScriptPath() (string, error) {
-	configDir, err := GetConfigDir()
-	if err != nil {
-		return "", err
-	}
-	return filepath.Join(configDir, CustomScriptName), nil
-}
-
 func SaveCustomScript(content string) error {
-	scriptPath, err := GetCustomScriptPath()
+	data := []byte(content)
+	if err := customlua.Validate(data); err != nil {
+		return err
+	}
+	path, err := customlua.Path()
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(scriptPath, []byte(content), 0644)
+	staged, err := customlua.Stage(filepath.Dir(path), data)
+	if err != nil {
+		return err
+	}
+	if err := os.Rename(staged, path); err != nil {
+		_ = os.Remove(staged)
+		return err
+	}
+	return nil
 }
 
 func LoadCustomScript() (string, error) {
-	scriptPath, err := GetCustomScriptPath()
-	if err != nil {
-		return DefaultLuaTemplate, err
+	// Keep malformed Lua editable. Only saving and starting require valid syntax.
+	data, err := customlua.Read()
+	if os.IsNotExist(err) {
+		return "", nil
 	}
-
-	data, err := os.ReadFile(scriptPath)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return DefaultLuaTemplate, nil
-		}
-		return DefaultLuaTemplate, err
-	}
-
-	if len(data) == 0 {
-		return DefaultLuaTemplate, nil
-	}
-
-	return string(data), nil
+	return string(data), err
 }
 
 func GetSettingsPath() (string, error) {
@@ -102,7 +83,12 @@ func loadSettings() (*Settings, error) {
 		return getDefaultSettings(), err
 	}
 	var raw map[string]json.RawMessage
-	_ = json.Unmarshal(data, &raw)
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return getDefaultSettings(), err
+	}
+	if raw == nil {
+		return getDefaultSettings(), errors.New("settings must be an object")
+	}
 	var settings Settings
 	if err := json.Unmarshal(data, &settings); err != nil {
 		return getDefaultSettings(), err
@@ -129,6 +115,37 @@ func SaveSettings(settings *Settings) error {
 	settingsMu.Lock()
 	defer settingsMu.Unlock()
 	return writeSettings(settings)
+}
+
+// SavePreferences never overwrites a newer profile selection or favorite
+// change with a stale copy from a settings window.
+func SavePreferences(next Settings) error {
+	settingsMu.Lock()
+	defer settingsMu.Unlock()
+	current, err := loadSettings()
+	if err != nil {
+		return err
+	}
+	next.DefaultProfile = current.DefaultProfile
+	next.FavoriteProfiles = current.FavoriteProfiles
+	return writeSettings(&next)
+}
+
+func ToggleFavorite(profile string) ([]string, error) {
+	settingsMu.Lock()
+	defer settingsMu.Unlock()
+	s, err := loadSettings()
+	if err != nil {
+		return nil, err
+	}
+	for i, name := range s.FavoriteProfiles {
+		if name == profile {
+			s.FavoriteProfiles = append(s.FavoriteProfiles[:i], s.FavoriteProfiles[i+1:]...)
+			return s.FavoriteProfiles, writeSettings(s)
+		}
+	}
+	s.FavoriteProfiles = append(s.FavoriteProfiles, profile)
+	return s.FavoriteProfiles, writeSettings(s)
 }
 
 // ApplyAutoStartSetting registers or removes the OS-level autostart entry
@@ -161,7 +178,26 @@ func writeSettings(settings *Settings) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(settingsPath, data, 0644)
+	return WritePrivateFile(settingsPath, data)
+}
+
+// WritePrivateFile replaces a user file only after flushing a complete sibling.
+func WritePrivateFile(path string, data []byte) error {
+	f, err := os.CreateTemp(filepath.Dir(path), ".unbound-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	if _, err = f.Write(data); err == nil {
+		err = f.Sync()
+	}
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), path)
 }
 
 func getDefaultSettings() *Settings {

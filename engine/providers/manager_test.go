@@ -2,6 +2,7 @@ package providers
 
 import (
 	"context"
+	"errors"
 	"testing"
 )
 
@@ -10,6 +11,8 @@ type fakeCallbackProvider struct {
 	profiles       []string
 	status         Status
 	currentProfile string
+	stopErr        error
+	ignoreStop     bool
 }
 
 func (f *fakeCallbackProvider) Name() string                     { return f.name }
@@ -27,9 +30,100 @@ func (f *fakeCallbackProvider) Start(_ context.Context, p string) error {
 	return nil
 }
 func (f *fakeCallbackProvider) Stop() error {
+	if f.stopErr != nil || f.ignoreStop {
+		return f.stopErr
+	}
 	f.currentProfile = ""
 	f.status = StatusStopped
 	return nil
+}
+
+func TestProviderManagerRestartExited(t *testing.T) {
+	for _, scenario := range []string{"running", "stopped", "crash", "uncertain", "cancelled", "explicit stop", "late stop"} {
+		t.Run(scenario, func(t *testing.T) {
+			m := NewProviderManager()
+			p := &fakeCallbackProvider{name: "owned", profiles: []string{"other", "selected"}}
+			m.Register(p)
+			if err := m.Start(t.Context(), p.name, "selected"); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			switch scenario {
+			case "running":
+			case "uncertain":
+				p.status = StatusError
+			case "explicit stop":
+				if err := m.Stop(); err != nil {
+					t.Fatal(err)
+				}
+			case "late stop":
+				p.stopErr = errors.New("stop timeout")
+				if m.Stop() == nil {
+					t.Fatal("expected timeout")
+				}
+				p.status, p.currentProfile = StatusStopped, ""
+			case "cancelled":
+				cancel()
+				p.status, p.currentProfile = StatusStopped, ""
+			case "stopped":
+				p.status, p.currentProfile = StatusStopped, ""
+			case "crash":
+				p.status, p.currentProfile = StatusError, ""
+			}
+			restarted, err := m.RestartExited(ctx)
+			want := scenario == "stopped" || scenario == "crash"
+			if err != nil || restarted != want {
+				t.Fatalf("restarted=%t want=%t err=%v", restarted, want, err)
+			}
+			if want {
+				if p.currentProfile != "selected" {
+					t.Fatalf("switched profile to %s", p.currentProfile)
+				}
+				p.status, p.currentProfile = StatusStopped, ""
+				if again, err := m.RestartExited(ctx); again || err != nil {
+					t.Fatalf("repeated crash loop: %t %v", again, err)
+				}
+			}
+		})
+	}
+}
+
+func TestProviderManagerPreservesOwnerOnRejectedSwitch(t *testing.T) {
+	for _, reason := range []string{"unknown", "cancelled", "stop failed", "still running", "error with child"} {
+		t.Run(reason, func(t *testing.T) {
+			m := NewProviderManager()
+			first := &fakeCallbackProvider{name: "first"}
+			next := &fakeCallbackProvider{name: "next", status: StatusStopped}
+			m.Register(first)
+			m.Register(next)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			if err := m.Start(ctx, first.name, "Recommended"); err != nil {
+				t.Fatal(err)
+			}
+			target := next.name
+			switch reason {
+			case "unknown":
+				target = "not registered"
+			case "cancelled":
+				cancel()
+			case "stop failed", "error with child":
+				first.stopErr = errors.New("stop failed")
+				if reason == "error with child" {
+					first.status = StatusError
+				}
+			case "still running":
+				first.ignoreStop = true
+			}
+			if err := m.Start(ctx, target, "other"); err == nil {
+				t.Fatal("switch unexpectedly succeeded")
+			}
+			if m.ActiveEngineName() != first.name || m.ActiveProfileName() != "Recommended" || next.status != StatusStopped {
+				t.Fatalf("lost original profile or started a second provider: first=%+v next=%+v", first, next)
+			}
+		})
+	}
 }
 
 func TestProviderManagerCurrentProfileNameDelegatesEmptyEngineToActiveProvider(t *testing.T) {

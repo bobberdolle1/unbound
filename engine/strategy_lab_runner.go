@@ -104,6 +104,7 @@ type OSZapretCandidateProcess struct {
 	stderrBuf *safeBuffer
 	stdoutBuf *safeBuffer
 	done      chan struct{}
+	cleanup   func() error // single-use result shared with the process waiter
 	waitErr   error
 	stopErr   error
 	exitCode  int
@@ -153,10 +154,11 @@ func (p *OSZapretCandidateProcess) Argv() []string {
 	return p.argv
 }
 
+var errCandidateCleanup = errors.New("candidate cleanup failed")
+
 func (p *OSZapretCandidateProcess) Stop() error {
 	p.mu.Lock()
-	// If already in a terminal stopped/exited state, return existing stopErr or nil
-	if p.state == ProcessStateExited || p.state == ProcessStateExitedEarly {
+	if p.state == ProcessStateExited || p.state == ProcessStateStopFailed {
 		err := p.stopErr
 		p.mu.Unlock()
 		return err
@@ -164,72 +166,29 @@ func (p *OSZapretCandidateProcess) Stop() error {
 	p.state = ProcessStateStopping
 	p.mu.Unlock()
 
-	// Check if already finished naturally
+	// Terminate only the child handle we own. A PID may have been reused.
+	var killErr error
+	if p.Alive() && p.cmd != nil && p.cmd.Process != nil {
+		killErr = p.cmd.Process.Kill()
+	}
+	var err error
 	select {
 	case <-p.done:
-		p.mu.Lock()
-		p.state = ProcessStateExited
-		p.mu.Unlock()
-		return nil
-	default:
+		if p.cleanup != nil {
+			err = p.cleanup()
+		}
+	case <-time.After(3 * time.Second):
+		err = fmt.Errorf("candidate process (PID=%d) failed to exit: termination err: %v", p.pid, killErr)
 	}
-
-	if (p.cmd == nil || p.cmd.Process == nil) && p.pid == 0 {
-		p.mu.Lock()
-		p.state = ProcessStateExited
-		p.mu.Unlock()
-		return nil
-	}
-
-	logger := GetLogger()
-	logger.Infof("Lab", "[LAB] stopping temporary candidate process (PID=%d)", p.pid)
-
-	var termErr error
-	if runtime.GOOS == "windows" && p.pid != 0 {
-		killCmd := exec.Command("taskkill.exe", "/F", "/T", "/PID", fmt.Sprintf("%d", p.pid))
-		killCmd.SysProcAttr = GetHiddenSysProcAttr()
-		termErr = killCmd.Run()
-	} else if p.cmd != nil && p.cmd.Process != nil {
-		termErr = p.cmd.Process.Kill()
-	}
-
-	// 1. Bounded wait for process completion
-	select {
-	case <-p.done:
-		p.mu.Lock()
-		p.state = ProcessStateExited
-		p.mu.Unlock()
-		time.Sleep(50 * time.Millisecond) // driver handle unhook delay
-		logger.Infof("Lab", "[LAB] candidate process (PID=%d) stopped cleanly", p.pid)
-		return nil
-	case <-time.After(1500 * time.Millisecond):
-		logger.Warnf("Lab", "[LAB] candidate process (PID=%d) stop timeout, attempting fallback kill", p.pid)
-	}
-
-	// 2. Fallback termination
-	if p.cmd != nil && p.cmd.Process != nil {
-		_ = p.cmd.Process.Kill()
-	}
-	select {
-	case <-p.done:
-		p.mu.Lock()
-		p.state = ProcessStateExited
-		p.mu.Unlock()
-		time.Sleep(50 * time.Millisecond)
-		logger.Infof("Lab", "[LAB] candidate process (PID=%d) stopped after fallback", p.pid)
-		return nil
-	case <-time.After(1500 * time.Millisecond):
-		// Still alive!
-	}
-
-	// If still not done, factual process has failed to exit!
 	p.mu.Lock()
-	p.state = ProcessStateStopFailed
-	err := fmt.Errorf("candidate process (PID=%d) failed to exit: termination err: %v", p.pid, termErr)
-	p.stopErr = err
-	p.mu.Unlock()
-	logger.Errorf("Lab", "[LAB] %v", err)
-	return err
+	defer p.mu.Unlock()
+	if err != nil {
+		p.state = ProcessStateStopFailed
+		p.stopErr = fmt.Errorf("%w: %w", errCandidateCleanup, err)
+	} else {
+		p.state = ProcessStateExited
+	}
+	return p.stopErr
 }
 
 // DefaultCandidateRunner is the production runner for Windows and Linux.
@@ -363,7 +322,11 @@ func (r *DefaultCandidateRunner) StartCandidate(ctx context.Context, cand Strate
 	cmd.Stderr = stderrBuf
 	cmd.Stdout = stdoutBuf
 
-	if err := cmd.Start(); err != nil {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	cleanup, err := startLabCommand(cmd)
+	if err != nil {
 		logger.Errorf("Lab", "[LAB] failed to start candidate %q: %v", cand.Name, err)
 		return nil, fmt.Errorf("failed to start candidate process: %w", err)
 	}
@@ -377,6 +340,7 @@ func (r *DefaultCandidateRunner) StartCandidate(ctx context.Context, cand Strate
 		stderrBuf: stderrBuf,
 		stdoutBuf: stdoutBuf,
 		done:      done,
+		cleanup:   cleanup,
 		state:     ProcessStateStarting,
 	}
 
@@ -389,6 +353,11 @@ func (r *DefaultCandidateRunner) StartCandidate(ctx context.Context, cand Strate
 		}
 		proc.mu.Unlock()
 		close(done)
+		// Natural exits must release ownership even before the next Stop.
+		// Stop waits on the same cached result and propagates any failure.
+		if cleanup != nil {
+			cleanup()
+		}
 	}()
 	// Detect if candidate is explicitly invoked in dry-run mode
 	isDryRun := false
@@ -412,7 +381,12 @@ func (r *DefaultCandidateRunner) StartCandidate(ctx context.Context, cand Strate
 
 	for {
 		select {
+		case <-ctx.Done():
+			return nil, errors.Join(ctx.Err(), proc.Stop())
 		case <-done:
+			if err := proc.Stop(); err != nil {
+				return nil, err
+			}
 			proc.mu.Lock()
 			exitCode := -1
 			if cmd.ProcessState != nil {
@@ -469,9 +443,8 @@ func (r *DefaultCandidateRunner) StartCandidate(ctx context.Context, cand Strate
 			proc.mu.Unlock()
 
 			// Strict interception invariant: probe MUST NOT begin without verified CAPTURE_READY!
-			_ = proc.Stop()
-			return nil, fmt.Errorf("candidate %q failed to reach CAPTURE_READY within %v (no WinDivert initialization detected, out: %s)",
-				cand.Name, readyTimeout, strings.TrimSpace(combinedOut))
+			return nil, errors.Join(fmt.Errorf("candidate %q failed to reach CAPTURE_READY within %v (no WinDivert initialization detected, out: %s)",
+				cand.Name, readyTimeout, strings.TrimSpace(combinedOut)), proc.Stop())
 		}
 	}
 }

@@ -1118,22 +1118,6 @@ export namespace main {
 		}
 	}
 
-	export class PingRecord {
-	    ts: number;
-	    lat: number;
-	    st: string;
-	
-	    static createFrom(source: any = {}) {
-	        return new PingRecord(source);
-	    }
-	
-	    constructor(source: any = {}) {
-	        if ('string' === typeof source) source = JSON.parse(source);
-	        this.ts = source["ts"];
-	        this.lat = source["lat"];
-	        this.st = source["st"];
-	    }
-	}
 	export class VNextHistorySummary {
 	    record_count: number;
 	    verified_count: number;
@@ -1160,6 +1144,7 @@ export namespace main {
 	    hosts: string[];
 	    verified_hosts: string[];
 	    applied: boolean;
+	    strategy_id?: string;
 	    summary: string;
 	    errors: string[];
 	
@@ -1174,6 +1159,7 @@ export namespace main {
 	        this.hosts = source["hosts"];
 	        this.verified_hosts = source["verified_hosts"];
 	        this.applied = source["applied"];
+	        this.strategy_id = source["strategy_id"];
 	        this.summary = source["summary"];
 	        this.errors = source["errors"];
 	    }

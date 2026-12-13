@@ -22,6 +22,7 @@ expected=(
 
 shift 3
 mkdir -p "$OUTPUT"
+[[ -z "$(find "$OUTPUT" -mindepth 1 -maxdepth 1 -print -quit)" ]] || { printf 'release output directory must be empty: %s\n' "$OUTPUT" >&2; exit 1; }
 
 artifacts=()
 for source in "$@"; do

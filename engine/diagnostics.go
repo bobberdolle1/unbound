@@ -104,24 +104,14 @@ func checkTCPTimestampsBool() bool {
 	return checkTCPTimestamps().Status == "OK"
 }
 func checkConflictingProcesses() DiagnosticResult {
-	conflicts := []string{
-		"goodbyedpi.exe", "winws.exe", "nfqws.exe",
-		"xray.exe", "happ.exe", "sing-box.exe", "v2ray.exe", "v2rayn.exe",
-		"clash.exe", "clash-verge.exe", "hiddify.exe", "nekoray.exe", "shadowsocks.exe",
-	}
-	found := []string{}
-	cmd := exec.Command("tasklist")
-	cmd.SysProcAttr = GetHiddenSysProcAttr()
-	out, _ := cmd.Output()
-	for _, c := range conflicts {
-		if strings.Contains(strings.ToLower(string(out)), c) {
-			found = append(found, c)
-		}
+	found, err := WindowsNetworkTools()
+	if err != nil {
+		return DiagnosticResult{"Conflicts", "Unknown", "Не удалось проверить список процессов", false}
 	}
 	if len(found) > 0 {
-		return DiagnosticResult{"Conflicts", "Warning", "Found: " + strings.Join(found, ", "), true}
+		return DiagnosticResult{"Conflicts", "Info", "Сетевое окружение: " + strings.Join(found, ", "), false}
 	}
-	return DiagnosticResult{"Conflicts", "OK", "No conflicts.", false}
+	return DiagnosticResult{"Conflicts", "OK", "Известные сетевые инструменты не обнаружены", false}
 }
 
 func checkWinDivertStatus() DiagnosticResult {

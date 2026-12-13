@@ -36,7 +36,7 @@ rm -rf "$EXTRACT_DIRECTORY"
 mkdir -p "$EXTRACT_DIRECTORY"
 tar -xzf "$ARCHIVE" -C "$EXTRACT_DIRECTORY"
 package="$EXTRACT_DIRECTORY/$root"
-for required in unbound README.md CHANGELOG.md LICENSE ZAPRET2_LICENSE.txt ZAPRET_LICENSE.txt ENGINE_PROVENANCE.json ENGINE_ASSETS.sha256 BUNDLE_SHA256SUMS.txt runtime/core_bin/linux/amd64/nfqws2 runtime/lua_scripts/zapret-lib.lua runtime/lists scripts/general_autotune.sh; do
+for required in unbound README.md CHANGELOG.md LICENSE ZAPRET2_LICENSE.txt ZAPRET_LICENSE.txt GOLUA_LICENSE.txt ENGINE_PROVENANCE.json ENGINE_ASSETS.sha256 BUNDLE_SHA256SUMS.txt runtime/core_bin/linux/amd64/nfqws2 runtime/lua_scripts/zapret-lib.lua runtime/lists scripts/general_autotune.sh; do
     [[ -e "$package/$required" ]] || { printf 'required package content is missing: %s\n' "$required" >&2; exit 1; }
 done
 for executable in unbound runtime/core_bin/linux/amd64/nfqws2 runtime/core_bin/linux/amd64/ip2net runtime/core_bin/linux/amd64/mdig scripts/general_autotune.sh; do

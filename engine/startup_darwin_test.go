@@ -6,8 +6,18 @@ package engine
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
+
+func TestLaunchAgentTray(t *testing.T) {
+	for _, minimized := range []bool{false, true} {
+		plist := launchAgent("/Applications/Me & You.app/Unbound", minimized)
+		if strings.Contains(plist, "<string>--tray</string>") != minimized || !strings.Contains(plist, "Me &amp; You.app") {
+			t.Fatalf("invalid plist: %s", plist)
+		}
+	}
+}
 
 func TestMacAutoStart_PathResolution(t *testing.T) {
 	homeDir, err := os.UserHomeDir()

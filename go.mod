@@ -3,6 +3,7 @@ module unbound
 go 1.26.0
 
 require (
+	github.com/arnodel/golua v0.2.0
 	github.com/getlantern/systray v1.2.2
 	github.com/quic-go/quic-go v0.65.0
 	github.com/wailsapp/wails/v2 v2.17.1

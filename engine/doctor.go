@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"fmt"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -114,11 +115,12 @@ func RunDoctorWithProgress(ctx context.Context, mode string, activeProfile strin
 	}
 
 	ce := NewConnectivityEngine(DefaultProbeTimeout)
+	_, engineVersion := localEngine()
 	result := &DoctorResult{
 		Mode:          mode,
 		Timestamp:     startTime,
 		AppVersion:    Version,
-		EngineVersion: BundledEngineVersion,
+		EngineVersion: engineVersion,
 		OS:            runtime.GOOS,
 		Arch:          runtime.GOARCH,
 		ActiveProfile: activeProfile,
@@ -493,10 +495,46 @@ func runAutostartDiagnostics() DiagnosticGroup {
 	return group
 }
 
+// WindowsNetworkTools lists known network tools without inferring which ones
+// carry traffic or hold a driver handle.
+func WindowsNetworkTools() ([]string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "tasklist.exe", "/FO", "CSV", "/NH")
+	cmd.SysProcAttr = GetHiddenSysProcAttr()
+	out, err := cmd.Output()
+	if err != nil {
+		return nil, err
+	}
+	return networkToolsFromTasklist(string(out)), nil
+}
+
+func networkToolsFromTasklist(output string) []string {
+	running := make(map[string]bool)
+	for line := range strings.SplitSeq(output, "\n") {
+		image, _, ok := strings.Cut(line, ",")
+		if ok {
+			running[strings.ToLower(strings.Trim(strings.TrimSpace(image), `"`))] = true
+		}
+	}
+	var found []string
+	for _, image := range []string{
+		"winws.exe", "goodbyedpi.exe", "nfqws.exe", "zapret.exe", "ciadpi.exe", "byedpi.exe",
+		"openvpn.exe", "warp-svc.exe", "expressvpn.exe", "nordvpn-service.exe",
+		"xray.exe", "happ.exe", "sing-box.exe", "v2ray.exe", "v2rayn.exe",
+		"clash.exe", "clash-verge.exe", "hiddify.exe", "nekoray.exe", "shadowsocks.exe",
+	} {
+		if running[image] {
+			found = append(found, image)
+		}
+	}
+	return found
+}
+
 func runConflictDiagnostics() DiagnosticGroup {
 	group := DiagnosticGroup{
 		ID:     "group_conflicts",
-		Name:   "Конфликтующие программы",
+		Name:   "Сетевое окружение",
 		Probes: make([]ProbeResult, 0, 1),
 	}
 	now := time.Now()
@@ -505,43 +543,27 @@ func runConflictDiagnostics() DiagnosticGroup {
 		ID:        "conflicts_check",
 		Service:   "Conflicts",
 		Category:  "Process Scan",
-		Name:      "Поиск конкурирующих DPI-блокировщиков",
+		Name:      "Сетевые инструменты и VPN",
 		Target:    "Running Processes",
 		Transport: "Local",
 		Timestamp: now,
 		Attempts:  1,
 	}
 
-	conflicts := []string{
-		"goodbyedpi.exe", "winws.exe", "nfqws.exe",
-		"xray.exe", "sing-box.exe", "v2ray.exe", "v2rayn.exe",
-		"clash.exe", "clash-verge.exe", "hiddify.exe", "nekoray.exe",
-	}
-
-	var found []string
-	if runtime.GOOS == "windows" {
-		cmd := exec.Command("tasklist.exe")
-		cmd.SysProcAttr = GetHiddenSysProcAttr()
-		out, err := cmd.Output()
-		if err == nil {
-			outStr := strings.ToLower(string(out))
-			for _, c := range conflicts {
-				if strings.Contains(outStr, c) {
-					found = append(found, c)
-				}
-			}
-		}
-	}
-
-	if len(found) > 0 {
-		pConf.Status = StatusWarning
-		pConf.Stage = StageSystem
-		pConf.Class = FailConflictDetected
-		pConf.Details = fmt.Sprintf("Обнаружены параллельные процессы: %s (возможен конфликт за WinDivert)", strings.Join(found, ", "))
+	pConf.Stage = StageSystem
+	if runtime.GOOS != "windows" {
+		pConf.Status = StatusNotVerified
+		pConf.Details = "Проверка процессов Doctor доступна только в Windows"
+	} else if found, err := WindowsNetworkTools(); err != nil {
+		pConf.Status = StatusNotVerified
+		pConf.Details = "Не удалось проверить список процессов"
+	} else if len(found) > 0 {
+		pConf.Status = StatusInfo
+		pConf.Details = "На результаты могут влиять: " + strings.Join(found, ", ") + ". Конфликт не подтверждён."
 	} else {
 		pConf.Status = StatusPass
 		pConf.Success = true
-		pConf.Details = "Конкурирующих служб обхода (GoodbyeDPI, сторонние winws) не обнаружено"
+		pConf.Details = "Известные сетевые инструменты не обнаружены"
 	}
 	group.Probes = append(group.Probes, pConf)
 
@@ -748,7 +770,7 @@ func (dr *DoctorResult) FormatMarkdownReport() string {
 	sb.WriteString("# UNBOUND Diagnostic Report\n\n")
 	sb.WriteString(fmt.Sprintf("- **Date / Time**: %s\n", dr.Timestamp.Format("2006-01-02 15:04:05 MST")))
 	sb.WriteString(fmt.Sprintf("- **UNBOUND Version**: %s\n", dr.AppVersion))
-	sb.WriteString(fmt.Sprintf("- **Zapret2 Engine Version**: %s\n", dr.EngineVersion))
+	sb.WriteString(fmt.Sprintf("- **Engine Version**: %s\n", dr.EngineVersion))
 	sb.WriteString(fmt.Sprintf("- **Platform**: %s/%s\n", dr.OS, dr.Arch))
 	if dr.ActiveProfile != "" {
 		sb.WriteString(fmt.Sprintf("- **Active Profile**: %s\n", dr.ActiveProfile))
@@ -802,11 +824,7 @@ func (dr *DoctorResult) FormatMarkdownReport() string {
 					detail = fmt.Sprintf("%s (%s)", p.Error, p.Details)
 				}
 			}
-			detail = SanitizeReportText(detail)
-			target := SanitizeReportText(p.Target)
-			name := SanitizeReportText(p.Name)
-
-			sb.WriteString(fmt.Sprintf("| %s | %s | %s | %s | %s |\n", pIcon, name, target, latStr, detail))
+			sb.WriteString(fmt.Sprintf("| %s | %s | %s | %s | %s |\n", pIcon, p.Name, p.Target, latStr, detail))
 		}
 		sb.WriteString("\n")
 	}
@@ -820,19 +838,34 @@ func (dr *DoctorResult) FormatMarkdownReport() string {
 	}
 
 	sb.WriteString("---\n*Generated automatically by UNBOUND Connectivity Doctor.*\n")
-	return sb.String()
+	return SanitizeReportText(sb.String())
 }
 
 var (
-	userRegex = regexp.MustCompile(`(?i)[a-z]:\\users\\[^\\]+`)
-	homeRegex = regexp.MustCompile(`/home/[^/]+`)
+	homePath       = regexp.MustCompile(`(?i)((?:[a-z]:)?[\\/]+(?:users|home)[\\/]+)[^\\/\r\n"<>|]+`)
+	urlCredentials = regexp.MustCompile(`(?i)([a-z][a-z0-9+.-]*://)[^/\s@]+@`)
+	urlQuery       = regexp.MustCompile(`(?i)([a-z][a-z0-9+.-]*://[^\s?#]+)[?#][^\s|]*`)
+	authHeader     = regexp.MustCompile(`(?i)\b((?:proxy-)?authorization|(?:set-)?cookie|x-api-key)[ \t]*:[^\r\n|]*`)
+	secretValue    = regexp.MustCompile(`(?i)\b(password|passwd|token|access_token|refresh_token|api[_-]?key|ssid|bssid)\b["']?[ \t]*[:=][ \t]*(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s|,;]+)`)
+	ipv4Literal    = regexp.MustCompile(`\b(?:[0-9]{1,3}\.){3}[0-9]{1,3}\b`)
+	ipv6Candidate  = regexp.MustCompile(`(?i)[0-9a-f]*:[0-9a-f:]*:[0-9a-f:]*(?:%[\w.-]+)?`)
 )
 
-// SanitizeReportText redacts user names and home directory paths from logs/reports.
+// SanitizeReportText is a best-effort filter for exported text, not a
+// guarantee that arbitrary user-supplied log messages are anonymous.
 func SanitizeReportText(text string) string {
-	text = userRegex.ReplaceAllString(text, `C:\Users\<user>`)
-	text = homeRegex.ReplaceAllString(text, `/home/<user>`)
-	return text
+	text = homePath.ReplaceAllString(text, `${1}<user>`)
+	text = urlCredentials.ReplaceAllString(text, `${1}`)
+	text = urlQuery.ReplaceAllString(text, `${1}`)
+	text = authHeader.ReplaceAllString(text, `${1}: [hidden]`)
+	text = secretValue.ReplaceAllString(text, `${1}=[hidden]`)
+	text = ipv4Literal.ReplaceAllString(text, `[ip]`)
+	return ipv6Candidate.ReplaceAllStringFunc(text, func(s string) string {
+		if ip, err := netip.ParseAddr(s); err == nil && ip.Is6() {
+			return "[ip]"
+		}
+		return s
+	})
 }
 
 // OpenLogsFolder opens the logs directory in the operating system's native file explorer.

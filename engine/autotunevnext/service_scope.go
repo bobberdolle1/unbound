@@ -116,10 +116,13 @@ func ResolveServiceScope(ctx context.Context, target Target, resolver interface 
 	edges := make([]ServiceScopeEdge, 0, len(addresses))
 	seen := make(map[string]struct{}, len(addresses))
 	for _, address := range addresses {
-		if !address.IsValid() || address.IsUnspecified() || address.Is4In6() || address.Zone() != "" {
+		// LookupNetIP can return the same IPv4 as a mapped address from hosts
+		// and a native address from DNS. Never discard a zone by unmapping it.
+		canonicalIP := address.Unmap()
+		if !canonicalIP.IsValid() || canonicalIP.IsUnspecified() || address.Zone() != "" {
 			return ServiceScopeSnapshot{}, fmt.Errorf("%w: unsupported DNS address", ErrServiceScopeInvalid)
 		}
-		ip := net.IP(address.AsSlice())
+		ip := net.IP(canonicalIP.AsSlice())
 		family := familyForIP(ip)
 		if family == "" || !scopeAcceptFamily(ip, target.AddressFamily) {
 			if target.AddressFamily != "" && target.AddressFamily != observatory.AddressFamilyAny {
@@ -132,7 +135,7 @@ func ResolveServiceScope(ctx context.Context, target Target, resolver interface 
 			continue
 		}
 		seen[key] = struct{}{}
-		edges = append(edges, ServiceScopeEdge{IP: append(net.IP(nil), ip...), Family: family})
+		edges = append(edges, ServiceScopeEdge{IP: ip, Family: family})
 	}
 	if len(edges) == 0 {
 		return ServiceScopeSnapshot{}, ErrServiceScopeEmpty
@@ -229,15 +232,19 @@ func aggregateServiceScope(edges []EdgeEvidence) ServiceScopeValidation {
 		case EdgeTargetRegression:
 			result.Failed++
 			result.Status = ServiceScopeTargetRegression
-			return result
 		default:
 			result.Inconclusive++
 		}
 	}
+	if result.Status == ServiceScopeTargetRegression {
+		return result
+	}
 	if result.Failed > 0 {
 		result.Status = ServiceScopeStillFailing
-	} else if result.Inconclusive > 0 || result.Fixed == 0 {
+	} else if result.Inconclusive > 0 {
 		result.Status = ServiceScopeInconclusive
+	} else if result.Fixed == 0 {
+		result.Status = ServiceScopeNoActionNeeded
 	} else {
 		result.Status = ServiceScopeVerifiedFixed
 	}

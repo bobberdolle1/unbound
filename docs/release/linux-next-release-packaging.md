@@ -24,14 +24,14 @@
 ```bash
 commit="$(git rev-parse HEAD)"
 version="$(node -p "require('./wails.json').info.productVersion")"
-./scripts/build/package_linux_release.sh \
+bash ./scripts/build/package_linux_release.sh \
   --version "$version" --expected-commit "$commit" --mode local
 ```
 
 Release-координатор для будущего тега запускается только из чистого checkout и требует точный commit:
 
 ```bash
-./scripts/release/local_release_linux.sh <VERSION> <EXPECTED_COMMIT>
+bash ./scripts/release/local_release_linux.sh <VERSION> <EXPECTED_COMMIT>
 ```
 
 Он выполняет `bash ./scripts/ci/linux.sh all`, собирает архив, проверяет identity, `BUNDLE_SHA256SUMS.txt`, содержимое, права, отсутствие ссылок/опасных путей, распакованный `--version`, `--version --json`, `--help`, `--list-profiles --json` и `--test`, затем пишет `release/linux-release-evidence.json`.

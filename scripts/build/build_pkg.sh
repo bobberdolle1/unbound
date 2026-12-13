@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
 # Build native macOS installer package (.pkg) for UNBOUND.
-# Usage: ./scripts/build/build_pkg.sh [app_path] [output_pkg] [version]
+# Usage: bash ./scripts/build/build_pkg.sh [app_path] [output_pkg] [version]
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 
-VERSION="${3:-0.9.0}"
-if [ -f "$PROJECT_ROOT/wails.json" ] && [ -z "${3:-}" ]; then
-    VERSION="$(node -e "try { console.log(require('$PROJECT_ROOT/wails.json').info.productVersion); } catch(e) { console.log('0.9.0'); }")"
+VERSION="${3:-}"
+if [ -z "$VERSION" ]; then
+    VERSION="$(node -p 'require(process.argv[1]).info.productVersion' "$PROJECT_ROOT/wails.json")"
 fi
 
 APP_PATH="${1:-}"

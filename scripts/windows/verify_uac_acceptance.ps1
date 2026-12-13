@@ -5,16 +5,10 @@ param()
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
-$candidatePath = Join-Path $PSScriptRoot 'CANDIDATE.json'
+. (Join-Path $PSScriptRoot 'windows_bundle_check.ps1')
+$candidate = Assert-WindowsBundle $PSScriptRoot -QA
 $bin = Join-Path $PSScriptRoot 'Unbound.exe'
-if (-not (Test-Path $candidatePath -PathType Leaf) -or -not (Test-Path $bin -PathType Leaf)) {
-    throw 'Run this script from an extracted release bundle with CANDIDATE.json and Unbound.exe.'
-}
-$candidate = Get-Content $candidatePath -Raw | ConvertFrom-Json
-$identity = (& $bin --version --json | Out-String | ConvertFrom-Json)
-if ($identity.version -ne $candidate.version -or $identity.commit -ne $candidate.candidate_commit -or $identity.dirty -ne $false -or $identity.channel -ne 'release' -or $identity.os -ne 'windows') {
-    throw 'Candidate executable release identity mismatch.'
-}
+Assert-WindowsExecutable $PSScriptRoot $candidate
 
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 if (-not $isAdmin) {

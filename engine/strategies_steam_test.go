@@ -169,6 +169,7 @@ func TestSteamSafeArgsIsIdempotent(t *testing.T) {
 }
 
 func TestCatalogGuardsEveryProfileAgainstSteamDesync(t *testing.T) {
+	defer SetConfigDirForTest(t.TempDir())()
 	assets, err := ExtractAssets()
 	if err != nil {
 		t.Skipf("ExtractAssets unavailable: %v", err)

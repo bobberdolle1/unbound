@@ -73,13 +73,7 @@ func TestRenderGraphActivationRejectsSectionCountMismatch(t *testing.T) {
 
 // The committed runtime must not inherit the bounded experiment context.
 func TestCommitGraphIsIdempotentAndDetachesCancellation(t *testing.T) {
-	e := &WindowsGraphExecutor{ownedPIDs: map[int]struct{}{}}
-	e.active = &windowsGraphProcess{
-		done:    make(chan struct{}),
-		ready:   make(chan struct{}, 1),
-		cancel:  func() {},
-		hostSet: map[string]string{},
-	}
+	e := &WindowsGraphExecutor{active: &windowsGraphProcess{}}
 	if err := e.CommitGraph(ServiceGraphActivation{}); err != nil {
 		t.Fatalf("commit: %v", err)
 	}
@@ -135,8 +129,7 @@ func TestWindowsGraphExecutorOwnsItsRuntime(t *testing.T) {
 // ready channel, so verification that also drained it would report "not ready"
 // on every call after the first.
 func TestWindowsGraphReadinessLatches(t *testing.T) {
-	proc := &windowsGraphProcess{ready: make(chan struct{}, 1)}
-	exec := &WindowsGraphExecutor{active: proc, ownedPIDs: map[int]struct{}{}}
+	proc := &windowsGraphProcess{windowsCandidate: windowsCandidate{ready: make(chan struct{}, 1)}}
 	if proc.readyLatched.Load() {
 		t.Fatal("a process that never signalled ready must not report ready")
 	}
@@ -150,7 +143,6 @@ func TestWindowsGraphReadinessLatches(t *testing.T) {
 			t.Fatalf("verification %d: readiness must latch, not be consumed", i)
 		}
 	}
-	_ = exec
 }
 
 // RenderGraphActivation lives in a windows-only file, so tests that exercise

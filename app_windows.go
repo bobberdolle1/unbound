@@ -32,23 +32,10 @@ func checkAdminPrivileges() (bool, error) {
 }
 
 func registerOSProviders(a *App, assets *engine.AssetPaths) {
-	settings, _ := engine.GetSettings()
-	gameFilter := true
-	if settings != nil {
-		gameFilter = settings.GameFilter
-	}
-
-	listsDir, err := engine.GetListsDir()
-	if err != nil {
-		listsDir = assets.ListDir
-	}
-
-	zapretProvider := providers.NewZapret2WindowsProvider(assets.BinDir, assets.LuaDir, listsDir, assets.EngineSHA256, a.debugMode, gameFilter)
+	zapretProvider := providers.NewZapret2WindowsProvider(assets.BinDir, assets.LuaDir, assets.EngineSHA256, a.debugMode)
 
 	// Register status callback for Wails events
-	zapretProvider.SetStatusCallback(func(status providers.Status) {
-		runtime.EventsEmit(a.ctx, "status_changed", status)
-	})
+	zapretProvider.SetStatusCallback(a.providerStatusChanged)
 
 	// Register log callback for real-time logs and adaptive circular events
 	zapretProvider.SetLogCallback(func(log string) {

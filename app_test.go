@@ -51,25 +51,10 @@ func TestSaveBypassList_InvalidPath(t *testing.T) {
 func TestReadSaveBypassList_Success(t *testing.T) {
 	app := NewApp()
 
-	// Create mock config/lists dir for testing
-	listsDir, err := engine.GetListsDir()
-	if err != nil {
-		t.Fatalf("failed to get lists dir: %v", err)
-	}
-
+	defer engine.SetConfigDirForTest(t.TempDir())()
 	testFileName := "other.txt"
-	originalPath := filepath.Join(listsDir, testFileName)
-
-	// Backup original content if it exists
-	var backup []byte
-	backupExists := false
-	if _, err := os.Stat(originalPath); err == nil {
-		backup, _ = os.ReadFile(originalPath)
-		backupExists = true
-	}
-
 	testContent := "example-domain.com\nanother-example.net"
-	err = app.SaveBypassList(testFileName, testContent)
+	err := app.SaveBypassList(testFileName, testContent)
 	if err != nil {
 		t.Fatalf("failed to save bypass list: %v", err)
 	}
@@ -83,21 +68,79 @@ func TestReadSaveBypassList_Success(t *testing.T) {
 		t.Errorf("expected read content %q, got %q", testContent, readContent)
 	}
 
-	// Restore backup or cleanup
-	if backupExists {
-		os.WriteFile(originalPath, backup, 0644)
-	} else {
-		os.Remove(originalPath)
+}
+
+func TestSaveSettingsRollsBackSystemFailure(t *testing.T) {
+	dir := t.TempDir()
+	defer engine.SetConfigDirForTest(dir)()
+	defer engine.GetLogger().Close()
+	dns, auto, tcp := appSetSecureDNS, appApplyAutoStart, appEnableTimestamps
+	defer func() { appSetSecureDNS, appApplyAutoStart, appEnableTimestamps = dns, auto, tcp }()
+	calls := 0
+	appSetSecureDNS = func(bool) error { calls++; return errors.New("denied") }
+	appApplyAutoStart = appSetSecureDNS
+	appEnableTimestamps = func() error { return appSetSecureDNS(true) }
+	app := NewApp()
+	s, err := app.GetSettings()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, flag := range []*bool{&s.SecureDNS, &s.AutoStart, &s.EnableTCPTimestamps} {
+		*flag = true
+		if err := app.SaveSettings(s); err == nil {
+			t.Fatal("OS error hidden")
+		}
+		*flag = false
+		got, err := app.GetSettings()
+		if err != nil || got.SecureDNS || got.AutoStart || got.EnableTCPTimestamps {
+			t.Fatalf("persisted failed change: %+v %v", got, err)
+		}
+	}
+	before := calls
+	s.SecureDNS = true
+	release, err := engine.GetCoordinator().Acquire(engine.OpDoctor, "test", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = app.SaveSettings(s)
+	release()
+	if err == nil || calls != before {
+		t.Fatal("DNS mutation overlapped diagnostics")
+	}
+	s.AutoStart = true
+	if app.SaveSettings(s) == nil || calls != before {
+		t.Fatal("allowed multiple system writes")
+	}
+	s.AutoStart = false
+	if err := os.WriteFile(filepath.Join(dir, engine.SettingsFileName), []byte("null"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if app.SaveSettings(s) == nil || calls != before {
+		t.Fatal("invalid configuration overwritten")
 	}
 }
 
-func TestSecureDNS_Verification(t *testing.T) {
+func TestSaveSettingsPreservesIndependentProfileChanges(t *testing.T) {
+	defer engine.SetConfigDirForTest(t.TempDir())()
 	app := NewApp()
-	app.ctx = context.Background()
-
-	// Just call IsSecureDNSEnabled to verify it doesn't panic
-	// (Actual setting of secure DNS requires admin privileges and modify system network state, so we won't execute it to avoid breaking user's DNS during test)
-	_ = app.IsSecureDNSEnabled()
+	s, err := app.GetSettings()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := engine.SaveLastProfile("Recommended"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := app.ToggleFavoriteProfile("Saved"); err != nil {
+		t.Fatal(err)
+	}
+	s.ShowLogs = !s.ShowLogs
+	if err := app.SaveSettings(s); err != nil {
+		t.Fatal(err)
+	}
+	got, err := app.GetSettings()
+	if err != nil || got.DefaultProfile != "Recommended" || len(got.FavoriteProfiles) != 1 || got.FavoriteProfiles[0] != "Saved" || got.ShowLogs != s.ShowLogs {
+		t.Fatalf("stale preferences: %+v %v", got, err)
+	}
 }
 
 func TestAutoReconnectDoesNotStartDuringAutoTuneOrShutdown(t *testing.T) {
@@ -112,11 +155,68 @@ func TestAutoReconnectDoesNotStartDuringAutoTuneOrShutdown(t *testing.T) {
 			app := NewApp()
 			app.ctx = context.Background()
 			setup.run(app)
-			app.AutoReconnectMonitor()
+			app.startAutoReconnect()
 			if app.autoReconnectCancel != nil || app.autoReconnectID != 0 {
 				t.Fatal("auto-reconnect monitor started during an exclusive lifecycle")
 			}
 		})
+	}
+}
+
+func TestAutoReconnectFollowsSavedSettingDuringSession(t *testing.T) {
+	defer engine.SetConfigDirForTest(t.TempDir())()
+	defer engine.GetLogger().Close()
+	app := NewApp()
+	app.ctx = t.Context()
+	app.manager, _ = productVNextTestManager(t)
+	settings := &engine.Settings{}
+	if err := engine.SaveSettings(settings); err != nil {
+		t.Fatal(err)
+	}
+	settings.AutoReconnect = true
+	if err := app.SaveSettings(settings); err != nil {
+		t.Fatal(err)
+	}
+	app.mu.Lock()
+	started := app.autoReconnectCancel != nil
+	app.mu.Unlock()
+	if !started {
+		t.Fatal("enabling recovery did not arm it for the running profile")
+	}
+	settings.AutoReconnect = false
+	if err := app.SaveSettings(settings); err != nil {
+		t.Fatal(err)
+	}
+	app.autoReconnectWG.Wait()
+	if app.autoReconnectCancel != nil || app.manager.ActiveProfileName() != "profile-X" {
+		t.Fatal("disabling recovery left a monitor or disturbed the active profile")
+	}
+}
+
+func TestAutoReconnectDefersToDiagnosticsAndNeverRotates(t *testing.T) {
+	defer engine.SetConfigDirForTest(t.TempDir())()
+	defer engine.GetLogger().Close()
+	app := NewApp()
+	app.ctx = t.Context()
+	manager, p := productVNextTestManager(t)
+	app.manager = manager
+	if app.recoverExitedProfile(app.ctx) || p.stops != 0 || len(p.starts) != 1 {
+		t.Fatal("healthy process was interrupted")
+	}
+	if err := p.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	release, err := engine.GetCoordinator().Acquire(engine.OpDoctor, "test", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	if app.recoverExitedProfile(app.ctx) || len(p.starts) != 1 {
+		t.Fatal("recovery interfered with Doctor")
+	}
+	release()
+	if !app.recoverExitedProfile(app.ctx) || len(p.starts) != 2 || p.starts[1] != "profile-X" {
+		t.Fatalf("expected same-profile restart: %v", p.starts)
 	}
 }
 
@@ -255,38 +355,78 @@ func TestExecuteAcceptanceProbeFailures(t *testing.T) {
 				stopErr: errors.New("cannot release WinDivert handle"),
 			},
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
-		defer cancel()
-		// Probe will fail first on unreachable IP, which is expected
-		err := executeAcceptanceProbe(ctx, runner, cand, "dummy_filter", net.ParseIP("192.0.2.1"))
-		if err == nil {
-			t.Fatal("Expected error, got nil")
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		err := executeAcceptanceProbe(ctx, runner, cand, "dummy_filter", net.ParseIP("127.0.0.1"))
+		if !errors.Is(err, runner.proc.stopErr) || !strings.Contains(err.Error(), "TLS handshake: FAIL") {
+			t.Fatalf("expected both probe and cleanup errors, got %v", err)
 		}
 	})
 }
 
-func TestSummarizeLivePingResultsClassifiesDNSFailure(t *testing.T) {
-	latency, status, services, serviceStatus := summarizeLivePingResults([]engine.ProbeResult{
+func TestServiceHealthPreservesIndividualFailures(t *testing.T) {
+	results := []engine.ProbeResult{
 		{Name: "YouTube", Status: engine.StatusFail, Class: engine.FailDNS},
-		{Name: "Discord", Status: engine.StatusFail, Class: engine.FailDNS},
-	})
-	if latency != 0 || status != "dns_failure" {
-		t.Fatalf("DNS-only failures = (%d, %q), want (0, dns_failure)", latency, status)
+		{Name: "Discord", Status: engine.StatusFail, Class: engine.FailTLS},
 	}
-	if len(services) != 0 || serviceStatus["YouTube"] != string(engine.FailDNS) {
-		t.Fatalf("DNS failure diagnostics = services:%v statuses:%v", services, serviceStatus)
+	allFailed := summarizeServiceHealth(results)
+	if allFailed.status != "failed" || len(allFailed.services) != 0 || allFailed.serviceStatus["Discord"] != string(engine.FailTLS) {
+		t.Fatalf("expected failures without invented timings: %+v", allFailed)
+	}
+	results[1] = engine.ProbeResult{Name: "Discord", Status: engine.StatusPass, Latency: 500 * time.Microsecond}
+	partial := summarizeServiceHealth(results)
+	if latency, ok := partial.services["Discord"]; partial.status != "partial" || !ok || latency != 0 || partial.serviceStatus["YouTube"] != string(engine.FailDNS) {
+		t.Fatalf("fast service masked an outage: %+v", partial)
+	}
+	if empty := summarizeServiceHealth(nil); empty.status != "error" || !empty.checkedAt.IsZero() {
+		t.Fatalf("no results reported as a measurement: %+v", empty)
 	}
 }
 
-func TestSummarizeLivePingResultsPreservesSuccessfulService(t *testing.T) {
-	latency, status, services, serviceStatus := summarizeLivePingResults([]engine.ProbeResult{
-		{Name: "YouTube", Status: engine.StatusFail, Class: engine.FailDNS},
-		{Name: "Discord", Status: engine.StatusPass, Latency: 120 * time.Millisecond},
-	})
-	if latency != 120 || status != "ok" {
-		t.Fatalf("mixed results = (%d, %q), want (120, ok)", latency, status)
+func TestServiceHealthLifecycle(t *testing.T) {
+	app := NewApp()
+	app.ctx = t.Context()
+	calls := 0
+	probe := func(context.Context) []engine.ProbeResult {
+		calls++
+		return []engine.ProbeResult{{Name: "Discord", Status: engine.StatusPass, Latency: 15 * time.Millisecond}}
 	}
-	if services["Discord"] != 120 || serviceStatus["YouTube"] != string(engine.FailDNS) {
-		t.Fatalf("mixed diagnostics = services:%v statuses:%v", services, serviceStatus)
+	uncertain := func() bool { return true }
+	if got := app.GetLivePing(); got["status"] != "stopped" || got["active"] != false || got["checkedAt"] != int64(0) {
+		t.Fatalf("stopped: %+v", got)
+	}
+	app.manager, _ = productVNextTestManager(t)
+	app.profileChange = true
+	if got := app.measureServices(probe, uncertain); got.status != "paused" || calls != 0 {
+		t.Fatalf("probed during transition: %+v", got)
+	}
+	app.profileChange = false
+	first := app.measureServices(probe, uncertain)
+	second := app.measureServices(probe, uncertain)
+	if first.status != "ok" || !first.uncertain || first.checkedAt != second.checkedAt || calls != 1 {
+		t.Fatalf("unexpected duplicate probe or attribution: %+v %+v calls=%d", first, second, calls)
+	}
+	app.health.reset()
+	late := app.measureServices(func(ctx context.Context) []engine.ProbeResult {
+		app.health.reset()
+		if ctx.Err() == nil {
+			t.Fatal("profile change did not cancel pending probes")
+		}
+		return probe(ctx)
+	}, uncertain)
+	if late.status != "paused" || !app.health.last.checkedAt.IsZero() {
+		t.Fatal("published a stale response after a profile change")
+	}
+}
+
+func TestServiceHealthManagedUsesRealProbes(t *testing.T) {
+	app := NewApp()
+	app.ctx = t.Context()
+	app.vNextService = &productVNextService{graphManaged: &graphManagedService{state: GraphManagedActive}}
+	got := app.measureServices(func(context.Context) []engine.ProbeResult {
+		return []engine.ProbeResult{{Name: "YouTube", Status: engine.StatusFail, Class: engine.FailConnectTimeout}}
+	}, func() bool { return false })
+	if got.status != "failed" || got.serviceStatus["YouTube"] != string(engine.FailConnectTimeout) {
+		t.Fatalf("managed activation must not imply reachability: %+v", got)
 	}
 }

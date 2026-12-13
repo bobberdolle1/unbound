@@ -37,6 +37,24 @@ go test -v ./engine/providers/...
 sudo UNBOUND_FIREWALL_TEST=1 go test -v ./engine/providers/ -run Live
 ```
 
+Тесты с реальным запуском профиля меняют системные сетевые настройки даже при отдельном каталоге конфигурации. По умолчанию они не запускаются. Только на выделенном стенде с нужными правами и без постороннего прокси:
+
+```bash
+UNBOUND_PHYSICAL_ACCEPT=1 go test ./tests -run '^Test(CLIHeadlessMode|CLIWithInvalidProfile|E2E_CLIHeadlessStartStop)$' -count=1 -v
+```
+
+Сравните состояние сети до и после прогона. Завершение процесса по таймауту не считается успешной остановкой.
+
+### Упаковка Windows `amd64`
+
+Из корня проекта на Windows:
+
+```powershell
+go test ./tests -run '^TestWindowsPackagingIsolated$' -count=1
+```
+
+Тест создаёт оба ZIP во временном каталоге из тестовых файлов и сверяет точный состав, контрольные суммы, метаданные кандидата и совпадение бинарника. Он не собирает релиз, не запускает `Unbound.exe` или скрипты приёмки. Проверка настоящих архивов и порядок [физической приёмки](release/release-lifecycle.md#windows-публичный-архив-и-физическая-приёмка) относятся к отдельному этапу релиза.
+
 ### Экспериментальный Linux `amd64` пакет
 
 Пакетирование выполняется только на Linux `x86_64`; оно не публикует артефакт:
@@ -44,11 +62,11 @@ sudo UNBOUND_FIREWALL_TEST=1 go test -v ./engine/providers/ -run Live
 ```bash
 commit="$(git rev-parse HEAD)"
 version="$(node -p "require('./wails.json').info.productVersion")"
-./scripts/build/package_linux_release.sh \
+bash ./scripts/build/package_linux_release.sh \
   --version "$version" --expected-commit "$commit" --mode local
 ```
 
-Скрипт создаёт локальный archive, извлекает его в временную директорию, проверяет `BUNDLE_SHA256SUMS.txt`, identity, права и команды `--version`, `--version --json`, `--help`, `--list-profiles --json`, `--test`. Для будущего release candidate используйте только чистый checkout и `scripts/release/local_release_linux.sh <VERSION> <COMMIT>`.
+Скрипт создаёт локальный archive, извлекает его в временную директорию, проверяет `BUNDLE_SHA256SUMS.txt`, identity, права и команды `--version`, `--version --json`, `--help`, `--list-profiles --json`, `--test`. Для будущего release candidate используйте только чистый checkout и `bash scripts/release/local_release_linux.sh <VERSION> <COMMIT>`.
 
 ### Bounded service graph (герметичные тесты)
 
@@ -89,12 +107,11 @@ go test ./engine/autotunevnext/... -run 'ServiceGraphExperiment|PrepareServiceGr
 - [x] Гарантированный `Flush` правил фаервола при завершении процесса (`SIGTERM`/`SIGINT`).
 - [x] Сборка и запуск CLI-версии (`./build/bin/unbound-linux --version`).
 
-### 🍎 macOS (pf divert socket + universal tpws)
-- [x] Проверка admin/wheel прав пользователя.
-- [x] Настройка изолированного `pf`-якоря `com.unbound.zapret` без затирания пользовательских правил.
-- [x] Автоматическая развертка нативного **Universal (arm64 + x86_64) `tpws`** из `engine/core_bin/darwin/tpws`.
-- [x] Кнопка **«Остановить tpws»** мгновенно завершает процессы `tpws` и очищает якорь `pfctl`.
-- [x] Выход из приложения (`QuitApp`) полностью отключает обход и очищает фаервол.
+### 🍎 macOS (системный SOCKS + Universal tpws)
+- [ ] Проверить обе архитектуры встроенного `engine/core_bin/darwin/tpws` и его SHA-256.
+- [ ] На выделенном стенде сравнить системный SOCKS до запуска, во время работы и после остановки или выхода из приложения. Проверить, что не изменены другие сетевые сервисы.
+- [ ] Проверить отказ при занятом порте, неоднозначном маршруте и включённом чужом SOCKS. При смене адреса прокси во время работы сохранить новый адрес.
+- [ ] Проверить передачу TCP через SOCKS отдельно от браузерного воспроизведения. Перехват UDP и изменение правил PF не ожидаются.
 
 ---
 

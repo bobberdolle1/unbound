@@ -239,7 +239,7 @@ func TestWindowsJobAttachFailureRetainsPostStartOwnership(t *testing.T) {
 	if attachErr == nil {
 		t.Fatal("injected job attachment failure did not fire")
 	}
-	if err := runtime.postStartFailure(context.Background(), active, attachErr); err == nil {
+	if err := runtime.postStartFailure(active, attachErr); err == nil {
 		t.Fatal("uncertain post-start cleanup passed")
 	}
 	if runtime.active == nil {
@@ -260,12 +260,51 @@ func TestWindowsJobAttachFailureRetainsPostStartOwnership(t *testing.T) {
 	}
 }
 
-func TestWindowsWinDivertServiceMissingRecognizesSystemErrorCode(t *testing.T) {
-	if !windowsWinDivertServiceMissing("[SC] EnumQueryServicesStatus:OpenService: error: 1060:") {
-		t.Fatal("WinDivert service error 1060 must mean the driver is absent")
-	}
-	if windowsWinDivertServiceMissing("SERVICE_NAME: WinDivert\nSTATE: 4 RUNNING") {
-		t.Fatal("running WinDivert service must not be treated as absent")
+func TestWindowsWinDivertCleanupRequiresAuditedExit(t *testing.T) {
+	for _, graph := range []bool{false, true} {
+		name := "candidate"
+		if graph {
+			name = "graph"
+		}
+		t.Run(name, func(t *testing.T) {
+			runtime, err := NewWindowsRuntime(RuntimeOptions{Provider: &windowsRuntimeProvider{}, Assets: &engine.AssetPaths{}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			runtime.cleanupWait = time.Millisecond
+			done := make(chan struct{})
+			cleanupErr := errors.New("driver still shared")
+			calls := 0
+			proc := &windowsGraphProcess{windowsCandidate: windowsCandidate{
+				done: done, pid: 4321, cancel: func() {}, jobClosed: true,
+				cleanupDriver: func() error { calls++; return cleanupErr },
+			}}
+			var deactivate func(context.Context) error
+			if graph {
+				executor := &WindowsGraphExecutor{runtime: runtime, active: proc}
+				deactivate = executor.Deactivate
+			} else {
+				runtime.active = &proc.windowsCandidate
+				deactivate = runtime.Deactivate
+			}
+			runtime.processAlive = func(int) (bool, error) { return false, nil }
+			if err := deactivate(t.Context()); err == nil || calls != 0 {
+				t.Fatalf("reaper timeout: %v, cleanup calls %d", err, calls)
+			}
+			close(done)
+			runtime.processAlive = func(int) (bool, error) { return true, nil }
+			if err := deactivate(t.Context()); err == nil || calls != 0 {
+				t.Fatalf("PID still active: %v, cleanup calls %d", err, calls)
+			}
+			runtime.processAlive = func(int) (bool, error) { return false, windows.ERROR_ACCESS_DENIED }
+			if err := deactivate(t.Context()); !errors.Is(err, windows.ERROR_ACCESS_DENIED) || calls != 0 {
+				t.Fatalf("unknown PID state: %v, cleanup calls %d", err, calls)
+			}
+			runtime.processAlive = func(int) (bool, error) { return false, nil }
+			if err := deactivate(t.Context()); !errors.Is(err, cleanupErr) || calls != 1 {
+				t.Fatalf("cleanup result = %v, calls %d", err, calls)
+			}
+		})
 	}
 }
 

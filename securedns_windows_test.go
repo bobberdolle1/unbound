@@ -56,8 +56,11 @@ func TestWindowsSecureDNSAppliesOnlyToPhysicalAndProtectsCustomDNS(t *testing.T)
 	prevRunner := runSecureDNSPowerShell
 	defer func() { runSecureDNSPowerShell = prevRunner }()
 
+	static := false
 	currentAdapters := []windowsNetAdapterDNS{
 		{
+			Automatic:            &static,
+			InterfaceGuid:        "{aaaaaaab-1234-4321-aaaa-aaaaaaaaaaaa}",
 			InterfaceIndex:       5,
 			InterfaceAlias:       "Ethernet",
 			InterfaceDescription: "Intel(R) Ethernet Controller I225-V",
@@ -83,6 +86,11 @@ func TestWindowsSecureDNSAppliesOnlyToPhysicalAndProtectsCustomDNS(t *testing.T)
 			return json.Marshal(currentAdapters)
 		}
 		executedMutations = append(executedMutations, script)
+		if strings.Contains(script, "-ServerAddresses @('1.1.1.1'") {
+			currentAdapters[0].ServerAddresses = []string{"1.1.1.1", "1.0.0.1"}
+		} else if strings.Contains(script, "-ServerAddresses @('10.20.30.40')") {
+			currentAdapters[0].ServerAddresses = []string{"10.20.30.40"}
+		}
 		return nil, nil
 	}
 
@@ -104,19 +112,24 @@ func TestWindowsSecureDNSAppliesOnlyToPhysicalAndProtectsCustomDNS(t *testing.T)
 		t.Fatalf("expected 1 PowerShell mutation, got %d: %v", len(executedMutations), executedMutations)
 	}
 	if !strings.Contains(executedMutations[0], "-InterfaceIndex 5 ") ||
-		strings.Contains(executedMutations[0], "17") ||
-		strings.Contains(executedMutations[0], "22") ||
+		strings.Contains(executedMutations[0], "-InterfaceIndex 17 ") ||
+		strings.Contains(executedMutations[0], "-InterfaceIndex 22 ") ||
 		!strings.Contains(executedMutations[0], "'1.1.1.1'") {
 		t.Fatalf("unexpected enable script: %s", executedMutations[0])
 	}
 
-	// Simulate OS now reporting 1.1.1.1 on Ethernet and also 1.1.1.1 on Clash virtual NIC
-	currentAdapters[0].ServerAddresses = []string{"1.1.1.1", "1.0.0.1"}
-	if !isSecureDNSEnabledImpl() {
-		t.Fatal("expected isSecureDNSEnabledImpl() == true when physical adapter has 1.1.1.1")
+	if status, err := dnsStatus(); err != nil || status != "managed" {
+		t.Fatalf("status: %s %v", status, err)
 	}
 
-	// 3. Disabling SecureDNS restores the snapshotted static DNS (10.20.30.40) on InterfaceIndex 5!
+	// A new adapter reusing an old interface index must not inherit its snapshot.
+	id := currentAdapters[0].InterfaceGuid
+	currentAdapters[0].InterfaceGuid = "{bbbbbbbb-1234-4321-aaaa-bbbbbbbbbbbb}"
+	if err := setSecureDNSImpl(false); err == nil || len(executedMutations) != 1 {
+		t.Fatal("reused interface index accepted")
+	}
+	currentAdapters[0].InterfaceGuid = id
+	currentAdapters[0].InterfaceIndex = 25
 	executedMutations = nil
 	if err := setSecureDNSImpl(false); err != nil {
 		t.Fatalf("setSecureDNSImpl(false) after enable: %v", err)
@@ -124,17 +137,17 @@ func TestWindowsSecureDNSAppliesOnlyToPhysicalAndProtectsCustomDNS(t *testing.T)
 	if len(executedMutations) != 1 {
 		t.Fatalf("expected 1 restore mutation, got %d: %v", len(executedMutations), executedMutations)
 	}
-	if !strings.Contains(executedMutations[0], "-InterfaceIndex 5 -ServerAddresses @('10.20.30.40')") {
+	if !strings.Contains(executedMutations[0], "-InterfaceIndex 25 -AddressFamily IPv4") || !strings.Contains(executedMutations[0], "Set-DnsClientServerAddress -ServerAddresses @('10.20.30.40')") {
 		t.Fatalf("expected prior static DNS restore, got: %s", executedMutations[0])
 	}
 
-	// 4. If 8.8.8.8 is present without a saved snapshot, disabling resets ONLY InterfaceIndex 5.
+	// Public DNS without an ownership journal belongs to the user.
 	currentAdapters[0].ServerAddresses = []string{"8.8.8.8", "8.8.4.4"}
 	executedMutations = nil
 	if err := setSecureDNSImpl(false); err != nil {
 		t.Fatalf("setSecureDNSImpl(false) with 8.8.8.8: %v", err)
 	}
-	if len(executedMutations) != 1 || !strings.Contains(executedMutations[0], "-InterfaceIndex 5 -ResetServerAddress") {
-		t.Fatalf("expected -ResetServerAddress on InterfaceIndex 5, got: %v", executedMutations)
+	if len(executedMutations) != 0 {
+		t.Fatalf("unowned public DNS changed: %v", executedMutations)
 	}
 }

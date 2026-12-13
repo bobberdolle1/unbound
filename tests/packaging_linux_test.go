@@ -33,6 +33,7 @@ func TestLinuxPackagingArchive(t *testing.T) {
 		"LICENSE":                                false,
 		"ZAPRET2_LICENSE.txt":                    false,
 		"ZAPRET_LICENSE.txt":                     false,
+		"GOLUA_LICENSE.txt":                      false,
 		"ENGINE_PROVENANCE.json":                 false,
 		"ENGINE_ASSETS.sha256":                   false,
 		"BUNDLE_SHA256SUMS.txt":                  false,
@@ -115,7 +116,7 @@ func isLinuxPackageTopLevel(rel string, allowedPrefixes []string) bool {
 		}
 		return false
 	}
-	for _, name := range []string{"unbound", "README.md", "CHANGELOG.md", "LICENSE", "ZAPRET2_LICENSE.txt", "ZAPRET_LICENSE.txt", "ENGINE_PROVENANCE.json", "ENGINE_ASSETS.sha256", "BUNDLE_SHA256SUMS.txt"} {
+	for _, name := range []string{"unbound", "README.md", "CHANGELOG.md", "LICENSE", "ZAPRET2_LICENSE.txt", "ZAPRET_LICENSE.txt", "GOLUA_LICENSE.txt", "ENGINE_PROVENANCE.json", "ENGINE_ASSETS.sha256", "BUNDLE_SHA256SUMS.txt"} {
 		if rel == name {
 			return true
 		}

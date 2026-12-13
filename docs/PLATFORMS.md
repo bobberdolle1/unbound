@@ -20,8 +20,8 @@ Windows YouTube evidence from 2026-09-22 resolved `www.youtube.com` to Google ed
 | Платформа | Движок / перехват | Релизный формат | Поддерживаемый трафик |
 |-----------|-------------------|-----------------|------------------------|
 | 🪟 **Windows 10/11 x64** | Zapret 2 `winws2.exe` + WinDivert | Wails GUI + CLI | TCP и UDP/QUIC согласно профилю |
-| 🐧 **Linux amd64** | Zapret 2 `nfqws2` + NFQUEUE | **EXPERIMENTAL** CLI `tar.gz` (`unbound-v0.9.0-linux-amd64.tar.gz`) | TCP и UDP/QUIC согласно профилю |
-| 🍎 **macOS 11+ Intel/Apple Silicon** | Zapret `tpws --socks` + system SOCKS; profile-specific PF UDP/443 fallback | Universal Wails GUI + CLI | TCP only |
+| 🐧 **Linux amd64** | Zapret 2 `nfqws2` + NFQUEUE | **EXPERIMENTAL** CLI `tar.gz` (`unbound-v0.10.0-linux-amd64.tar.gz`) | TCP и UDP/QUIC согласно профилю |
+| 🍎 **macOS 11+ Intel/Apple Silicon** | Zapret `tpws --socks` + system SOCKS | Universal Wails GUI + CLI | TCP only |
 
 ---
 
@@ -51,15 +51,17 @@ Windows YouTube evidence from 2026-09-22 resolved `www.youtube.com` to Google ed
 **Требования:** macOS 11+, права администратора только для профилей, блокирующих UDP/443 через `pf`, WebKit в составе системы.
 
 - Universal `tpws` (`x86_64` + `arm64`) работает как локальный SOCKS4/5 TCP-прокси на `127.0.0.1:9888`; UNBOUND применяет SOCKS только к сетевому сервису активного default route.
-- PF не перенаправляет TCP в SOCKS listener. Для Ultimate/YouTube-профилей он ограниченно блокирует UDP/443, чтобы браузеры откатывались с QUIC на TCP; остальные профили не меняют UDP.
+- UNBOUND не меняет PF и не блокирует QUIC. Даже для профиля `YouTube QUIC Aggressive` на Mac обрабатываются только TCP-соединения приложений, которые используют системный SOCKS.
+- Если сервис маршрута не определён однозначно или на нём уже включён другой SOCKS, запуск останавливается без подмены настроек. При остановке UNBOUND не перезаписывает новый адрес прокси, установленный пользователем.
 - `tpws` не обрабатывает UDP/QUIC. Профиль `Discord TCP Bypass (Web / Gateway)` охватывает HTTPS/Gateway TCP, но не Discord voice media.
+- Через системный SOCKS по-прежнему идут все соединения приложений, которые его используют. Для HTTP/HTTPS встроенные профили изменяют только трафик из списков доменов. Общие профили используют `youtube.txt`, `youtubeGV.txt`, `discord.txt`, `telegram.txt` и `other.txt`; профиль конкретного сервиса — только его списки. Другие домены проходят через SOCKS без этих изменений. Пользовательские профили задают собственные правила.
 - Приложение не подписано Apple Developer ID и не notarized. После загрузки GitHub Gatekeeper может потребовать снять quarantine через включённый `fix_gatekeeper.command`; это осознанное локальное действие пользователя.
 
 ---
 
 ## Целостность и происхождение
 
-- Zapret2 для Windows/Linux закреплён на [`v1.0.5.1`](https://github.com/bol-van/zapret2/releases/tag/v1.0.5.1), commit [`a1bca5a85e25ab138e9617a560c262fcf53e969a`](https://github.com/bol-van/zapret2/commit/a1bca5a85e25ab138e9617a560c262fcf53e969a).
+- Zapret2 для Windows/Linux закреплён на [`v1.0.7`](https://github.com/bol-van/zapret2/releases/tag/v1.0.7), commit [`038c97e5819df10f8e8c22a2f1fffe57f2f7379b`](https://github.com/bol-van/zapret2/commit/038c97e5819df10f8e8c22a2f1fffe57f2f7379b).
 - macOS `tpws` собирается как Universal (`x86_64` + `arm64`) из exact upstream commit [`d437963452674faadfd45adcd62466272b5a2fcd`](https://github.com/bol-van/zapret/commit/d437963452674faadfd45adcd62466272b5a2fcd), следующего за base tag `v72.13`; это не upstream release tag. Причина pin: upstream исправление совместимости macOS resolver stack. Не маркировать как `v72.14`.
 - Полные URL, commit SHA, SHA256 исходного архива и артефакта, лицензии и список вендоренных путей находятся в [`../engine/ENGINE_PROVENANCE.json`](../engine/ENGINE_PROVENANCE.json).
 - Встроенные runtime-ассеты сверяются с [`../engine/ENGINE_ASSETS.sha256`](../engine/ENGINE_ASSETS.sha256) перед привилегированным запуском. Каждый релизный архив содержит `BUNDLE_SHA256SUMS.txt`; GitHub Release содержит `SHA256SUMS.txt`.

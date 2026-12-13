@@ -1,6 +1,13 @@
 import { WindowMinimise, WindowToggleMaximise, EventsOn } from '../../wailsjs/runtime/runtime';
 import { HideWindowToTray, QuitApp, ShowNotification } from '../../wailsjs/go/main/App';
 
+export interface AutotuneCompletion {
+  success: boolean;
+  profile?: string;
+  message?: string;
+  error?: string;
+}
+
 export interface AutotuneProgressData {
   msg?: string;
   percent?: number;
@@ -84,7 +91,7 @@ export const eventBus = {
   onAutotuneProgress: (callback: (data: AutotuneProgressData) => void) => safeEventsOn('autotune_progress', callback),
   onAutotuneLog: (callback: (msg: string) => void) => safeEventsOn('autotune_log', callback),
   onEngineLog: (callback: (msg: string) => void) => safeEventsOn('engine_log', callback),
-  onAutotuneComplete: (callback: (data: { success: boolean; profile?: string; error?: string }) => void) =>
+  onAutotuneComplete: (callback: (data: AutotuneCompletion) => void) =>
     safeEventsOn('autotune_complete', callback),
   onOpenAutoTuneVNext: (callback: () => void) => safeEventsOn('open_autotune_vnext', callback),
   onAutoTuneVNextProgress: (callback: (data: AutoTuneVNextProgressData) => void) =>

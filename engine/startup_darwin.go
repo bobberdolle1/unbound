@@ -5,10 +5,9 @@ package engine
 
 import (
 	"fmt"
+	"html"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"strings"
 )
 
 const (
@@ -20,8 +19,7 @@ const (
     <string>com.bobberdolle1.unbound</string>
     <key>ProgramArguments</key>
     <array>
-        <string>%s</string>
-        <string>--tray</string>
+        <string>%s</string>%s
     </array>
     <key>RunAtLoad</key>
     <true/>
@@ -35,6 +33,14 @@ const (
 </plist>
 `
 )
+
+func launchAgent(path string, minimized bool) string {
+	args := ""
+	if minimized {
+		args = "\n        <string>--tray</string>"
+	}
+	return fmt.Sprintf(macOSLaunchAgentsPlist, html.EscapeString(path), args)
+}
 
 // EnableAutoStart creates a launchd plist file in ~/Library/LaunchAgents/
 func EnableAutoStart() error {
@@ -64,26 +70,24 @@ func EnableAutoStart() error {
 	}
 
 	plistPath := filepath.Join(launchAgentsDir, MacOSPlistFilename)
-	plistContent := fmt.Sprintf(macOSLaunchAgentsPlist, exePath)
+	s, err := GetSettings()
+	if err != nil {
+		return err
+	}
+	plistContent := launchAgent(exePath, s.StartMinimized)
 
-	if err := os.WriteFile(plistPath, []byte(plistContent), 0644); err != nil {
+	if err := WritePrivateFile(plistPath, []byte(plistContent)); err != nil {
 		logger.Errorf("Startup", "Failed to write plist: %v", err)
 		return fmt.Errorf("failed to write plist: %w", err)
 	}
 
-	// Load the plist into launchd
-	cmd := exec.Command("launchctl", "load", plistPath)
-	output, err := cmd.CombinedOutput()
-	if err != nil {
-		// It's OK if launchctl fails (e.g., already loaded)
-		logger.Debugf("Startup", "launchctl load returned: %v, output: %s", err, string(output))
-	}
-
-	logger.Info("Startup", "Auto-start enabled successfully via launchd")
+	// RunAtLoad would start another instance immediately. Registration is
+	// for the next login, not a request to start or stop the running app.
+	logger.Info("Startup", "Auto-start registered for next login")
 	return nil
 }
 
-// DisableAutoStart removes the launchd plist file and unloads it from launchd.
+// DisableAutoStart removes the launch agent for the next login.
 func DisableAutoStart() error {
 	logger := GetLogger()
 	logger.Info("Startup", "Disabling auto-start via launchd")
@@ -95,17 +99,6 @@ func DisableAutoStart() error {
 
 	plistPath := filepath.Join(homeDir, "Library", "LaunchAgents", MacOSPlistFilename)
 
-	// Unload from launchd first
-	cmd := exec.Command("launchctl", "unload", plistPath)
-	output, err := cmd.CombinedOutput()
-	if err != nil {
-		outputStr := string(output)
-		if !strings.Contains(outputStr, "Could not find specified service") {
-			logger.Debugf("Startup", "launchctl unload returned: %v, output: %s", err, outputStr)
-		}
-	}
-
-	// Remove the plist file
 	if err := os.Remove(plistPath); err != nil {
 		if os.IsNotExist(err) {
 			logger.Debug("Startup", "Plist file does not exist (already disabled)")
@@ -119,40 +112,12 @@ func DisableAutoStart() error {
 	return nil
 }
 
-// IsAutoStartEnabled checks if the launchd plist file exists and is loaded.
 func IsAutoStartEnabled() (bool, error) {
-	logger := GetLogger()
-	logger.Debug("Startup", "Checking auto-start status via launchd")
-
-	homeDir, err := os.UserHomeDir()
+	info, err := QueryAutoStartTaskRegistration()
 	if err != nil {
-		return false, fmt.Errorf("failed to get home directory: %w", err)
+		return false, err
 	}
-
-	plistPath := filepath.Join(homeDir, "Library", "LaunchAgents", MacOSPlistFilename)
-
-	// Check if plist file exists
-	if _, err := os.Stat(plistPath); os.IsNotExist(err) {
-		logger.Debug("Startup", "Auto-start is disabled (plist not found)")
-		return false, nil
-	}
-
-	// Check if loaded in launchd
-	cmd := exec.Command("launchctl", "list", "com.bobberdolle1.unbound")
-	output, err := cmd.CombinedOutput()
-	if err != nil {
-		outputStr := string(output)
-		if strings.Contains(outputStr, "Could not find") || strings.Contains(outputStr, "not found") {
-			logger.Debug("Startup", "Auto-start is disabled (not loaded in launchd)")
-			return false, nil
-		}
-		// File exists but not loaded - still count as enabled
-		logger.Debugf("Startup", "launchctl list returned: %v", err)
-		return true, nil
-	}
-
-	logger.Debug("Startup", "Auto-start is enabled (plist exists and loaded)")
-	return true, nil
+	return info.Exists, nil
 }
 
 func QueryAutoStartTaskRegistration() (*TaskRegistrationInfo, error) {
@@ -171,7 +136,7 @@ func QueryAutoStartTaskRegistration() (*TaskRegistrationInfo, error) {
 	return &TaskRegistrationInfo{
 		Exists:     true,
 		RawCommand: string(data),
-		TaskState:  "Loaded",
+		TaskState:  "Registered",
 	}, nil
 }
 
@@ -188,8 +153,11 @@ func SelfHealAutoStart() (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	absExe, _ := filepath.Abs(exe)
-	if !info.Exists || !strings.Contains(info.RawCommand, absExe) {
+	absExe, err := filepath.Abs(exe)
+	if err != nil {
+		return false, err
+	}
+	if !info.Exists || info.RawCommand != launchAgent(absExe, settings.StartMinimized) {
 		if err := EnableAutoStart(); err != nil {
 			return false, err
 		}

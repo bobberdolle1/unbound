@@ -7,6 +7,7 @@ import (
 )
 
 func TestDiscoveredProfilesPersistence(t *testing.T) {
+	defer SetConfigDirForTest(t.TempDir())()
 	tempFile := filepath.Join(t.TempDir(), "discovered_profiles.json")
 	cleanup := SetDiscoveredProfilesPathForTest(tempFile)
 	defer cleanup()
@@ -30,7 +31,7 @@ func TestDiscoveredProfilesPersistence(t *testing.T) {
 		Zapret2Args:    []string{"--filter-tcp=443", "--lua-desync=multisplit:pos=midsld"},
 	}
 
-	err = SaveDiscoveredProfile("YouTube Custom Bypass", cand1, "youtube.com")
+	_, err = SaveDiscoveredProfile("YouTube Custom Bypass", cand1, "youtube.com")
 	if err != nil {
 		t.Fatalf("SaveDiscoveredProfile failed: %v", err)
 	}
@@ -81,7 +82,7 @@ func TestDiscoveredProfilesPersistence(t *testing.T) {
 		Aggressiveness: AggressivenessMedium,
 		Zapret2Args:    []string{"--filter-tcp=443", "--lua-desync=fake:repeats=2"},
 	}
-	err = SaveDiscoveredProfile("Discord Voice Bypass", cand2, "discord.com")
+	_, err = SaveDiscoveredProfile("Discord Voice Bypass", cand2, "discord.com")
 	if err != nil {
 		t.Fatalf("SaveDiscoveredProfile cand2 failed: %v", err)
 	}
@@ -97,7 +98,7 @@ func TestDiscoveredProfilesPersistence(t *testing.T) {
 	// 5. Update cand1 by same name
 	cand1Updated := cand1
 	cand1Updated.Zapret2Args = []string{"--filter-tcp=443", "--lua-desync=multisplit:pos=midsld:repeats=2"}
-	err = SaveDiscoveredProfile("YouTube Custom Bypass", cand1Updated, "youtube.com")
+	_, err = SaveDiscoveredProfile("YouTube Custom Bypass", cand1Updated, "youtube.com")
 	if err != nil {
 		t.Fatalf("SaveDiscoveredProfile update failed: %v", err)
 	}
@@ -118,7 +119,40 @@ func TestDiscoveredProfilesPersistence(t *testing.T) {
 	}
 }
 
+func TestDiscoveredProfileProtectsCatalogAndDamagedStorage(t *testing.T) {
+	defer SetConfigDirForTest(t.TempDir())()
+	path := filepath.Join(t.TempDir(), DiscoveredProfilesFileName)
+	defer SetDiscoveredProfilesPathForTest(path)()
+	candidate := StrategyCandidate{TestedProtocol: "ANY", Protocol: "QUIC", Zapret2Args: []string{"--lua-desync=fake"}}
+	for _, name := range []string{" Recommended (hostfakesplit) ", "custom profile", "ADAPTIVE (EXPERIMENTAL)"} {
+		if _, err := SaveDiscoveredProfile(name, candidate, "example.org"); err == nil {
+			t.Fatalf("allowed replacement of %s", name)
+		}
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("reserved names mutated storage: %v", err)
+	}
+	p, err := SaveDiscoveredProfile("Test", candidate, "example.org")
+	if err != nil || p.Protocol != "QUIC" {
+		t.Fatalf("wrong registered protocol: %q, %v", p.Protocol, err)
+	}
+	updated, err := SaveDiscoveredProfile("test", candidate, "example.org")
+	if err != nil || updated.Name != p.Name || updated.ID != p.ID {
+		t.Fatalf("profile identity changed on update: %+v %v", updated, err)
+	}
+	if err := os.WriteFile(path, []byte("[{"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := SaveDiscoveredProfile("New", candidate, "example.org"); err == nil {
+		t.Fatal("damaged catalog overwritten")
+	}
+	if b, err := os.ReadFile(path); err != nil || string(b) != "[{" {
+		t.Fatalf("original not preserved: %q %v", b, err)
+	}
+}
+
 func TestDiscoveredProfileMigrationV1toV2(t *testing.T) {
+	defer SetConfigDirForTest(t.TempDir())()
 	tempFile := filepath.Join(t.TempDir(), "discovered_profiles_v1.json")
 	cleanup := SetDiscoveredProfilesPathForTest(tempFile)
 	defer cleanup()

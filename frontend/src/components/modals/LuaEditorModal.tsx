@@ -1,217 +1,135 @@
-import React from 'react';
-import { cn } from '../../lib/cn';
-import { UISelect } from '../UISelect';
+import { useEffect, useState } from 'react';
+import { defaultLuaConfig, generateLuaCode, modifiers, packets, parseLuaCode, positions, type LuaConfig } from '../../lib/lua';
+import { backendService } from '../../services/backend';
 import { UIX } from '../icons';
-import { generateLuaCode } from '../../lib/lua';
 
-interface LuaEditorModalProps {
-  isOpen: boolean;
+interface LuaEditorProps {
   onClose: () => void;
-  luaTab: 'builder' | 'code';
-  setLuaTab: (tab: 'builder' | 'code') => void;
-  luaIsAuto: boolean;
-  setLuaIsAuto: (auto: boolean) => void;
-  luaFakeBlob: string;
-  setLuaFakeBlob: (blob: string) => void;
-  luaPos: string;
-  setLuaPos: (pos: string) => void;
-  luaFool: string;
-  setLuaFool: (fool: string) => void;
-  luaTtl: number;
-  setLuaTtl: (ttl: number) => void;
-  luaCode: string;
-  setLuaCode: (code: string) => void;
-  onSave: () => void;
+  onSaved: () => void;
 }
 
-export const LuaEditorModal: React.FC<LuaEditorModalProps> = ({
-  isOpen,
-  onClose,
-  luaTab,
-  setLuaTab,
-  luaIsAuto,
-  setLuaIsAuto,
-  luaFakeBlob,
-  setLuaFakeBlob,
-  luaPos,
-  setLuaPos,
-  luaFool,
-  setLuaFool,
-  luaTtl,
-  setLuaTtl,
-  luaCode,
-  setLuaCode,
-  onSave,
-}) => {
-  if (!isOpen) return null;
+function Choice<K extends string>({ label, value, options, onChange }: {
+  label: string; value: K; options: Record<K, string>; onChange: (value: K) => void;
+}) {
+  return (
+    <label className="block space-y-1">
+      <span>{label}</span>
+      <span className="relative block">
+        <select value={value} aria-label={label} onChange={(e) => onChange(e.target.value as K)}
+          className="appearance-none w-full p-2.5 pr-8 bg-[var(--ui-bg)] text-[var(--ui-text)] border border-[var(--ui-border)] rounded-lg">
+          {(Object.keys(options) as K[]).map((key) => <option key={key} value={key}>{options[key]}</option>)}
+        </select>
+        <svg aria-hidden="true" viewBox="0 0 16 16" className="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 w-4 h-4">
+          <path d="M4 6l4 4 4-4" stroke="currentColor" fill="none" strokeWidth="1.5" />
+        </svg>
+      </span>
+    </label>
+  );
+}
+
+export function LuaEditorModal({ onClose, onSaved }: LuaEditorProps) {
+  const [original, setOriginal] = useState<string>();
+  const [code, setCode] = useState('');
+  const [showCode, setShowCode] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [discard, setDiscard] = useState(false);
+  const [error, setError] = useState('');
+  const config = showCode ? null : parseLuaCode(code);
+
+  useEffect(() => {
+    let closed = false;
+    backendService.loadCustomScript().then((text) => {
+      if (closed) return;
+      const initial = text || generateLuaCode(defaultLuaConfig);
+      setOriginal(initial);
+      setCode(initial);
+      setShowCode(!parseLuaCode(initial));
+    }).catch((err) => {
+      if (!closed) setError(`Не удалось открыть файл Lua: ${err}`);
+    });
+    return () => { closed = true; };
+  }, []);
+
+  function update(text: string) {
+    setCode(text);
+    setError('');
+    setDiscard(false);
+  }
+  function change(patch: Partial<LuaConfig>) {
+    if (config) update(generateLuaCode({ ...config, ...patch }));
+  }
+  function close() {
+    if (saving) return;
+    if (original !== undefined && code !== original && !discard) setDiscard(true);
+    else onClose();
+  }
+  async function save() {
+    setSaving(true);
+    setError('');
+    try {
+      await backendService.saveCustomScript(code);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+      setSaving(false);
+      return;
+    }
+    onSaved();
+  }
 
   return (
-    <div
-      className="fixed inset-0 z-[9990] flex items-center justify-center bg-black/70 backdrop-blur-sm p-4 app-no-drag"
-      onClick={onClose}
-    >
-      <div
-        className="w-full max-w-md bg-[var(--ui-panel)] border border-[var(--ui-border-strong)] rounded-2xl flex flex-col max-h-[85vh] p-5 shadow-2xl relative"
-        onClick={(e) => e.stopPropagation()}
-      >
-        <div className="flex justify-between items-center border-b border-[var(--ui-border)] pb-3 mb-3">
+    <div className="fixed inset-0 z-[9990] flex items-center justify-center bg-black/70 backdrop-blur-sm p-3 app-no-drag">
+      <div role="dialog" aria-modal="true" aria-labelledby="lua-title" onKeyDown={(e) => {
+        if (e.key === 'Escape') { e.stopPropagation(); if (discard) setDiscard(false); else close(); }
+      }} className="w-full max-w-lg max-h-full overflow-y-auto bg-[var(--ui-panel)] border border-[var(--ui-border-strong)] rounded-2xl p-5 space-y-4 text-xs text-[var(--ui-text-muted)] shadow-2xl">
+        <div className="flex justify-between items-center">
           <div>
-            <h3 className="text-sm font-semibold text-[var(--ui-text)]">Конструктор Lua-Стратегий</h3>
-            <span className="text-xs text-[var(--ui-text-muted)]">Настройка параметров LUA-обхода DPI</span>
+            <h3 id="lua-title" className="text-sm font-semibold text-[var(--ui-text)]">Конструктор Lua</h3>
+            <p>Custom Profile · TLS ClientHello · TCP 443</p>
           </div>
-          <button onClick={onClose} className="text-[var(--ui-text-muted)] hover:text-[var(--ui-text)] text-sm">
-            <UIX className="w-4 h-4" />
-          </button>
+          <button autoFocus aria-label="Закрыть редактор" disabled={saving} onClick={close} className="p-2"><UIX className="w-4 h-4" /></button>
         </div>
-
-        <div className="flex gap-2 border-b border-[var(--ui-border)] mb-3">
-          <button
-            onClick={() => setLuaTab('builder')}
-            className={cn(
-              'px-3 py-1 text-xs font-semibold border-b-2 transition-all',
-              luaTab === 'builder'
-                ? 'border-[var(--ui-text)] text-[var(--ui-text)]'
-                : 'border-transparent text-[var(--ui-text-muted)]'
-            )}
-          >
-            Конструктор
-          </button>
-          <button
-            onClick={() => {
-              if (luaIsAuto) {
-                setLuaCode(generateLuaCode({ fakeBlob: luaFakeBlob, pos: luaPos, fool: luaFool, ttl: luaTtl }));
-              }
-              setLuaTab('code');
-            }}
-            className={cn(
-              'px-3 py-1 text-xs font-semibold border-b-2 transition-all',
-              luaTab === 'code'
-                ? 'border-[var(--ui-text)] text-[var(--ui-text)]'
-                : 'border-transparent text-[var(--ui-text-muted)]'
-            )}
-          >
-            Код LUA
-          </button>
-        </div>
-
-        <div className="flex-1 overflow-y-auto mb-3 min-h-[240px] space-y-3">
-          {luaTab === 'builder' ? (
-            <div className="space-y-3 text-xs">
-              <div className="flex flex-col gap-1">
-                <span className="text-[11px] font-semibold text-[var(--ui-text-muted)]">
-                  Тип фейкового пакета:
-                </span>
-                <UISelect
-                  value={
-                    luaFakeBlob === 'fake_default_tls'
-                      ? 'TLS ClientHello'
-                      : luaFakeBlob === 'fake_default_quic'
-                      ? 'QUIC Initial'
-                      : luaFakeBlob === 'fake_http_request'
-                      ? 'HTTP GET'
-                      : luaFakeBlob
-                  }
-                  options={['TLS ClientHello', 'QUIC Initial', 'HTTP GET']}
-                  onChange={(val: string) => {
-                    setLuaIsAuto(true);
-                    if (val.includes('TLS')) setLuaFakeBlob('fake_default_tls');
-                    else if (val.includes('QUIC')) setLuaFakeBlob('fake_default_quic');
-                    else setLuaFakeBlob('fake_http_request');
-                  }}
-                  up={false}
-                />
-              </div>
-
-              <div className="flex flex-col gap-1">
-                <span className="text-[11px] font-semibold text-[var(--ui-text-muted)]">
-                  Разделение пакета:
-                </span>
-                <UISelect
-                  value={
-                    luaPos === '1'
-                      ? '1-й байт'
-                      : luaPos === '2'
-                      ? '2-й байт'
-                      : luaPos === 'host'
-                      ? 'Позиция Host/SNI'
-                      : luaPos
-                  }
-                  options={['1-й байт', '2-й байт', 'Позиция Host/SNI']}
-                  onChange={(val: string) => {
-                    setLuaIsAuto(true);
-                    if (val.includes('1-й')) setLuaPos('1');
-                    else if (val.includes('2-й')) setLuaPos('2');
-                    else setLuaPos('host');
-                  }}
-                  up={false}
-                />
-              </div>
-
-              <div className="flex flex-col gap-1">
-                <span className="text-[11px] font-semibold text-[var(--ui-text-muted)]">
-                  Метод обмана DPI (Fooling):
-                </span>
-                <UISelect
-                  value={
-                    luaFool === 'none'
-                      ? 'Пассивный (None)'
-                      : luaFool === 'badsum'
-                      ? 'Неверная чексумма (Badsum)'
-                      : luaFool === 'md5sig'
-                      ? 'Подмена MD5 Signature'
-                      : luaFool
-                  }
-                  options={['Пассивный (None)', 'Неверная чексумма (Badsum)', 'Подмена MD5 Signature']}
-                  onChange={(val: string) => {
-                    setLuaIsAuto(true);
-                    if (val.includes('None') || val.includes('Пассивный')) setLuaFool('none');
-                    else if (val.includes('Badsum') || val.includes('чексумма')) setLuaFool('badsum');
-                    else setLuaFool('md5sig');
-                  }}
-                  up={false}
-                />
-              </div>
-
-              <div className="flex flex-col gap-1">
-                <div className="flex justify-between font-semibold text-[var(--ui-text)]">
-                  <span>TTL ограничения:</span>
-                  <span>{luaTtl === 0 ? 'Отключено' : `${luaTtl} хопов`}</span>
-                </div>
-                <input
-                  type="range"
-                  min="0"
-                  max="12"
-                  value={luaTtl}
-                  onChange={(e) => {
-                    setLuaIsAuto(true);
-                    setLuaTtl(parseInt(e.target.value, 10));
-                  }}
-                  className="w-full accent-white"
-                />
-              </div>
+        {original === undefined ? !error && <p>Загрузка…</p> : (
+          <fieldset disabled={saving || discard} className="min-w-0 space-y-3">
+            <div className="grid grid-cols-2 gap-2">
+              <button aria-pressed={!showCode} onClick={() => setShowCode(false)} className={!showCode ? 'btn-ui-primary' : 'btn-ui-secondary'}>Параметры</button>
+              <button aria-pressed={showCode} onClick={() => setShowCode(true)} className={showCode ? 'btn-ui-primary' : 'btn-ui-secondary'}>Код Lua</button>
             </div>
-          ) : (
-            <textarea
-              value={luaCode}
-              onChange={(e) => {
-                setLuaIsAuto(false);
-                setLuaCode(e.target.value);
-              }}
-              className="w-full h-full min-h-[220px] p-3 font-mono text-xs border rounded-lg bg-[var(--ui-bg)] text-[var(--ui-text)] border-[var(--ui-border)] focus:outline-none"
-              placeholder="-- Введите ваш Lua код"
-            />
+            {showCode ? (
+              <>
+                <textarea aria-label="Исходный код Lua" value={code} spellCheck={false} onChange={(e) => update(e.target.value)}
+                  className="w-full h-[32vh] min-h-32 p-3 font-mono border rounded-lg bg-[var(--ui-bg)] text-[var(--ui-text)] border-[var(--ui-border)]" />
+                <p>Движок вызывает multisplit. При сохранении проверяется синтаксис, не безопасность кода. Запускайте только доверенные скрипты: они получают права движка.</p>
+              </>
+            ) : config ? (
+              <>
+                <Choice label="Разделение пакета" options={positions} value={config.pos} onChange={(pos) => change({ pos })} />
+                <Choice label="Дополнительный пакет" options={packets} value={config.fakeBlob} onChange={(fakeBlob) =>
+                  change(fakeBlob === 'none' ? { fakeBlob, fool: 'none', ttl: 0 } : { fakeBlob })} />
+                {config.fakeBlob !== 'none' && <>
+                  <Choice label="Изменение дополнительного пакета" options={modifiers} value={config.fool} onChange={(fool) => change({ fool })} />
+                  <label className="block">TTL дополнительного пакета: {config.ttl || 'по умолчанию'}
+                    <input type="range" min={0} max={12} value={config.ttl} onChange={(e) => change({ ttl: e.target.valueAsNumber })} className="mt-2 w-full accent-[var(--ui-text)]" />
+                  </label>
+                </>}
+              </>
+            ) : (
+              <>
+                <p>Это ручной код или старая версия шаблона. Настройки нельзя восстановить без потери правок. При замене изменится только черновик.</p>
+                <button className="btn-ui-secondary" onClick={() => update(generateLuaCode(defaultLuaConfig))}>Заменить черновик шаблоном</button>
+              </>
+            )}
+            <p>Для применения выберите Custom Profile и запустите движок на главной.</p>
+          </fieldset>
+        )}
+        {error && <p role="alert" className="break-words text-[var(--ui-text)]">{error}</p>}
+        {discard && <p role="alert">Закрыть без сохранения изменений?</p>}
+        <div className="flex flex-wrap gap-2 pt-3 border-t border-[var(--ui-border)]">
+          <button disabled={saving} onClick={discard ? () => setDiscard(false) : close} className="btn-ui-secondary flex-1">{discard ? 'Вернуться' : 'Отмена'}</button>
+          {discard ? <button onClick={onClose} className="btn-ui-primary flex-1">Не сохранять</button> : (
+            <button disabled={saving || original === undefined || (!showCode && !config)} onClick={save} className="btn-ui-primary flex-1">{saving ? 'Сохранение…' : 'Сохранить'}</button>
           )}
-        </div>
-
-        <div className="flex gap-2 pt-2 border-t border-[var(--ui-border)]">
-          <button onClick={onClose} className="btn-ui-secondary flex-1">
-            Отмена
-          </button>
-          <button onClick={onSave} className="btn-ui-primary flex-1">
-            Сохранить
-          </button>
         </div>
       </div>
     </div>
   );
-};
+}

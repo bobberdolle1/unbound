@@ -240,9 +240,13 @@ func aggregateServiceGraph(graph ServiceGraph, before, active, after map[string]
 		EdgeCount:   edgeCount,
 		Status:      ServiceGraphInconclusive,
 	}
-	regressed := false
-	fixedSomething := false
-	allRequiredValid := true
+	regressed := controlRegression(controls)
+	fixedSomething, stillFailing, uncertain := false, false, false
+	for _, control := range controls {
+		if control.Outcome == OutcomeInconclusive {
+			uncertain = true
+		}
+	}
 	for _, node := range graph.Nodes {
 		b, a, f := before[node.ID], active[node.ID], after[node.ID]
 		edges := make([]EdgeEvidence, 0, len(b))
@@ -262,25 +266,24 @@ func aggregateServiceGraph(graph ServiceGraph, before, active, after map[string]
 		out.Nodes = append(out.Nodes, ServiceGraphNodeResult{
 			NodeID: node.ID, Role: node.Role, Required: node.Required, Validation: validation,
 		})
-		if validation.Failed > 0 {
+		switch validation.Status {
+		case ServiceScopeTargetRegression:
 			regressed = true
-		}
-		if validation.Fixed > 0 {
+		case ServiceScopeVerifiedFixed:
 			fixedSomething = true
-		}
-		if node.Required && validation.Status != ServiceScopeVerifiedFixed {
-			allRequiredValid = false
+		case ServiceScopeStillFailing:
+			stillFailing = stillFailing || node.Required
+		case ServiceScopeInconclusive:
+			uncertain = uncertain || node.Required
 		}
 	}
 	switch {
 	case regressed:
 		out.Status = ServiceGraphRegression
-	case fixedSomething && allRequiredValid && !controlRegression(controls):
-		out.Status = ServiceGraphVerifiedFixed
-	case fixedSomething:
-		out.Status = ServiceGraphInconclusive
-	default:
+	case stillFailing:
 		out.Status = ServiceGraphStillFailing
+	case fixedSomething && !uncertain:
+		out.Status = ServiceGraphVerifiedFixed
 	}
 	return out
 }
@@ -303,7 +306,12 @@ func classifyGraphControl(baseline controlBaseline, active observatory.Observati
 		result.Reasons = []Reason{{Code: "CONTROL_COMPARISON_INAPPLICABLE"}}
 		return result
 	}
-	if observationSuccess(baseline.observation) && !observationSuccess(active) {
+	if !observationSuccess(baseline.observation) {
+		result.Outcome = OutcomeInconclusive
+		result.Reasons = []Reason{{Code: "CONTROL_BASELINE_UNAVAILABLE"}}
+		return result
+	}
+	if !observationSuccess(active) {
 		result.Outcome = OutcomeRegressionObserved
 		return result
 	}

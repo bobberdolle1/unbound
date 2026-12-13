@@ -17,11 +17,12 @@ type EngineOperation string
 const (
 	OpIdle             EngineOperation = "idle"
 	OpRunningProfile   EngineOperation = "running_profile"
+	OpAutoReconnect    EngineOperation = "auto_reconnect"
 	OpDoctor           EngineOperation = "doctor"
 	OpAutoTune         EngineOperation = "autotune"
 	OpStrategyLab      EngineOperation = "strategy_lab"
 	OpBypassComparison EngineOperation = "bypass_comparison"
-	OpEngineUpdate     EngineOperation = "engine_update"
+	OpNetworkSettings  EngineOperation = "network_settings"
 	OpShuttingDown     EngineOperation = "shutting_down"
 )
 

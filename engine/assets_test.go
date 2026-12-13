@@ -69,11 +69,79 @@ func TestVerifyExtractedFilesDetectsTampering(t *testing.T) {
 	}
 }
 
+func TestDefaultListsPreserveExistingData(t *testing.T) {
+	dir := t.TempDir()
+	defer SetConfigDirForTest(dir)()
+	if err := copyDefaultUserLists(); err != nil {
+		t.Fatal(err)
+	}
+	lists, err := GetListsDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	entries, err := os.ReadDir(lists)
+	if err != nil || len(entries) < 2 {
+		t.Fatalf("incomplete fresh install: %v %v", entries, err)
+	}
+	first := filepath.Join(lists, entries[0].Name())
+	files := map[string]string{
+		first:                                    "my.example\n",
+		filepath.Join(lists, entries[1].Name()):  "",
+		filepath.Join(dir, "custom_profile.lua"): "unfinished(",
+		filepath.Join(dir, "securedns_windows_state.json"): `{"previous":"legacy"}`,
+		filepath.Join(dir, "settings.json"):                `{"autoStart":true,"autoStartProfile":false,"defaultProfile":"Recommended (hostfakesplit)","secureDns":true,"favoriteProfiles":["Alternative 3 (multisplit SNI)"]}`,
+	}
+	for name, content := range files {
+		if err := os.WriteFile(name, []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := copyDefaultUserLists(); err != nil {
+		t.Fatal(err)
+	}
+	settings, err := GetSettings()
+	if err != nil || !settings.AutoStart || settings.AutoStartProfile || !settings.SecureDNS ||
+		settings.DefaultProfile != "Recommended (hostfakesplit)" || len(settings.FavoriteProfiles) != 1 ||
+		settings.FavoriteProfiles[0] != "Alternative 3 (multisplit SNI)" {
+		t.Fatalf("upgrade changed preferences: %+v %v", settings, err)
+	}
+	if source, err := LoadCustomScript(); err != nil || source != "unfinished(" {
+		t.Fatalf("old Lua no longer editable: %q %v", source, err)
+	}
+	// Simulate a competing writer between the initial check and publication.
+	data := []byte("default")
+	if err := publishVerified(first, data, 0600, testSHA256(data), false); err != nil {
+		t.Fatal(err)
+	}
+	for name, content := range files {
+		if got, err := os.ReadFile(name); err != nil || string(got) != content {
+			t.Fatalf("upgrade changed %s: %q %v", name, got, err)
+		}
+	}
+	if err := os.Remove(first); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(first, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := copyDefaultUserLists(); err == nil {
+		t.Fatal("directory accepted as list")
+	}
+	if err := writeFileAtomicVerified(first, data, 0600, testSHA256(data)); err == nil {
+		t.Fatal("directory replaced by asset")
+	}
+	if info, err := os.Stat(first); err != nil || !info.IsDir() {
+		t.Fatal("failed publication removed existing directory")
+	}
+}
+
 func TestExtractAssetsUsesPrivateRuntime(t *testing.T) {
-	paths, err := ExtractAssets()
+	defer SetConfigDirForTest(t.TempDir())()
+	paths, err := extractAssets()
 	if err != nil {
 		t.Fatalf("ExtractAssets: %v", err)
 	}
+	defer os.RemoveAll(paths.RootDir)
 	if filepath.Base(paths.RootDir) == "clearflow" {
 		t.Fatalf("legacy predictable runtime path is still in use: %s", paths.RootDir)
 	}

@@ -75,6 +75,83 @@ func (p *fakeAutoTuneProvider) CurrentProfile() string {
 	return p.active
 }
 
+func TestAutoTuneV3HealthyBaselineNeverStartsCandidate(t *testing.T) {
+	provider := &fakeAutoTuneProvider{}
+	options := DefaultAutoTuneOptions()
+	options.Probe = func(context.Context, string) (ProbeResult, error) {
+		return ProbeResult{Success: true, CertValid: true, TLSVersion: 0x0304, Latency: 99 * time.Millisecond}, nil
+	}
+	result, err := RunAutoTuneV3(t.Context(), provider, []Profile{{Name: "Alternative 3"}}, nil, options)
+	if err != nil || !result.Completed || !result.NoActionNeeded || result.ProfileName != "" || result.BaselineAvailable != len(options.Targets) || len(provider.starts) != 0 {
+		t.Fatalf("healthy route changed: result=%+v starts=%v err=%v", result, provider.starts, err)
+	}
+}
+
+func TestAutoTuneV3RejectsFasterButUnchangedPartialBaseline(t *testing.T) {
+	provider := &fakeAutoTuneProvider{}
+	options := lifecycleTestOptions(provider)
+	options.Targets = append(options.Targets, Target{Name: "open", URL: "https://open.test", Priority: 10})
+	options.Probe = func(_ context.Context, url string) (ProbeResult, error) {
+		if url != "https://open.test" {
+			return ProbeResult{}, errors.New("unavailable")
+		}
+		latency := time.Second
+		if provider.CurrentProfile() != "" {
+			latency = time.Millisecond
+		}
+		return ProbeResult{Success: true, CertValid: true, Latency: latency}, nil
+	}
+	result, err := RunAutoTuneV3(t.Context(), provider, []Profile{{Name: "Fast"}}, nil, options)
+	if err == nil || result != nil || len(provider.starts) != 1 || provider.CurrentProfile() != "" {
+		t.Fatalf("latency alone selected a winner: result=%+v err=%v", result, err)
+	}
+}
+
+func TestAutoTuneV3RequiresImprovementOverRunningProfile(t *testing.T) {
+	provider := &fakeAutoTuneProvider{}
+	opts := lifecycleTestOptions(provider)
+	opts.Targets = []Target{{Name: "A", URL: "a"}, {Name: "B", URL: "b"}, {Name: "C", URL: "c", Priority: 100}}
+	opts.current = map[string]TargetStatus{"A": {OK: true}, "B": {}, "C": {}}
+	opts.Probe = func(_ context.Context, url string) (ProbeResult, error) {
+		profile := provider.CurrentProfile()
+		ok := profile == "trade" && url != "a" || profile == "same" && url == "a" || profile == "better" && url != "c"
+		return ProbeResult{Success: ok, CertValid: ok}, nil
+	}
+	result, err := RunAutoTuneV3(t.Context(), provider, []Profile{{Name: "trade"}, {Name: "same"}, {Name: "better"}}, nil, opts)
+	if err != nil || result.ProfileName != "better" {
+		t.Fatalf("candidate lost a working target or recovered nothing: %+v %v", result, err)
+	}
+}
+
+func TestAutoTuneV3CancellationReportsStopFailure(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	stopErr := errors.New("stop refused")
+	provider := &fakeAutoTuneProvider{stopErr: stopErr, stopErrOnCall: 2, onStart: func(string) { cancel() }}
+	opts := lifecycleTestOptions(provider)
+	opts.StabilizationDelay = time.Minute
+	result, err := RunAutoTuneV3(ctx, provider, []Profile{{Name: "candidate"}}, nil, opts)
+	requireAutoTuneLifecycleFailure(t, result, err)
+	if !errors.Is(err, stopErr) || !errors.Is(err, context.Canceled) {
+		t.Fatalf("missing stop or cancellation: %v", err)
+	}
+}
+
+func TestAutoTuneV3CancelAfterFinalProbeCannotSelectWinner(t *testing.T) {
+	provider := &fakeAutoTuneProvider{}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	progress := func(_, _ int, _ string, ok, _ int, _ string) {
+		if ok > 0 {
+			cancel()
+		}
+	}
+	result, err := RunAutoTuneV3(ctx, provider, []Profile{{Name: "A"}}, progress, lifecycleTestOptions(provider))
+	if !errors.Is(err, context.Canceled) || result != nil || provider.CurrentProfile() != "" {
+		t.Fatalf("late cancellation: result=%+v err=%v", result, err)
+	}
+}
+
 func TestAutoTuneV3MeasuresBaselineAndRanksEveryProfile(t *testing.T) {
 	provider := &fakeAutoTuneProvider{}
 	targets := []Target{
@@ -148,7 +225,7 @@ func TestAutoTuneV3AbortsOnLifecycleStartFailure(t *testing.T) {
 			if provider.CurrentProfile() != "" {
 				t.Fatal("profile probe ran after lifecycle start failure")
 			}
-			return ProbeResult{Success: true, CertValid: true}, nil
+			return ProbeResult{}, errors.New("unavailable")
 		},
 		ProbeTimeout: time.Second,
 		MinimumOK:    1,
@@ -172,7 +249,7 @@ func TestAutoTuneV3CancellationStopsActiveProvider(t *testing.T) {
 	options := AutoTuneOptions{
 		Targets: []Target{{Name: "target", URL: "https://target.test", Priority: 1}},
 		Probe: func(context.Context, string) (ProbeResult, error) {
-			return ProbeResult{Success: true, CertValid: true}, nil
+			return ProbeResult{}, errors.New("unavailable")
 		},
 		ProbeTimeout:       time.Second,
 		StabilizationDelay: time.Minute,

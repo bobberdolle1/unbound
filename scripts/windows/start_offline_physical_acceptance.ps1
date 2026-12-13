@@ -9,7 +9,12 @@ param(
  [ValidateRange(1, 60)] [int]$SmokeSleepSeconds = 3,
  [switch]$SimulateNotificationFailure
 )
-$CandidateDirectory = (Resolve-Path $CandidateDirectory -ErrorAction Stop).Path
+$ErrorActionPreference = 'Stop'
+$CandidateDirectory = (Resolve-Path -LiteralPath $CandidateDirectory -ErrorAction Stop).Path
+if ($SmokeMode -eq 'Acceptance') {
+    . (Join-Path $PSScriptRoot 'windows_bundle_check.ps1')
+    [void](Assert-WindowsBundle $CandidateDirectory -QA -Commit $CandidateCommit)
+}
 $ArchivePath = (Resolve-Path $ArchivePath -ErrorAction Stop).Path
 $worker = Join-Path $CandidateDirectory 'run_offline_physical_acceptance.ps1'
 if (-not (Test-Path $worker -PathType Leaf)) {
@@ -18,8 +23,8 @@ if (-not (Test-Path $worker -PathType Leaf)) {
 if (-not (Test-Path $worker -PathType Leaf)) { throw "Worker missing: $worker" }
 $args = @('-NoProfile','-ExecutionPolicy','Bypass')
 if ($SmokeMode -ne 'Acceptance') { $args += @('-WindowStyle', 'Hidden') }
-$args += @('-File',$worker,'-CandidateDirectory',$CandidateDirectory,'-CandidateCommit',$CandidateCommit,'-ArchivePath',$ArchivePath,'-SmokeMode',$SmokeMode,'-SmokeSleepSeconds',$SmokeSleepSeconds)
-if ($OutputRoot) { $args += @('-OutputRoot', $OutputRoot) }
+$args += @('-File',"`"$worker`"",'-CandidateDirectory',"`"$CandidateDirectory`"",'-CandidateCommit',$CandidateCommit,'-ArchivePath',"`"$ArchivePath`"",'-SmokeMode',$SmokeMode,'-SmokeSleepSeconds',$SmokeSleepSeconds)
+if ($OutputRoot) { $args += @('-OutputRoot', "`"$([IO.Path]::GetFullPath($OutputRoot).TrimEnd('\'))`"") }
 if ($SimulateNotificationFailure) { $args += '-SimulateNotificationFailure' }
 $startParameters = @{ FilePath = 'powershell.exe'; ArgumentList = $args; WorkingDirectory = $CandidateDirectory; PassThru = $true }
 if ($SmokeMode -eq 'Acceptance') { $startParameters.Verb = 'RunAs' }

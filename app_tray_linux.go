@@ -92,9 +92,6 @@ func getAppMenu(a *App) *menu.Menu {
 		a.ShowFromTray()
 		appRuntimeEventsEmit(a.ctx, "open_autotune_vnext")
 	})
-	engineMenu.AddText("Остановить конфликтующие процессы", nil, func(*menu.CallbackData) {
-		_ = a.KillConflicts()
-	})
 	engineMenu.AddSeparator()
 	engineMenu.AddText("Выход", keys.CmdOrCtrl("q"), func(*menu.CallbackData) {
 		a.QuitApp()

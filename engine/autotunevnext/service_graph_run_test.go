@@ -266,7 +266,43 @@ func TestServiceGraphExperimentStillFailingWhenNoFix(t *testing.T) {
 	if err != nil {
 		t.Fatalf("experiment: %v", err)
 	}
-	if result.Status == ServiceGraphVerifiedFixed {
-		t.Fatal("a graph that fixed nothing must not report VERIFIED_FIXED")
+	if result.Status != ServiceGraphStillFailing {
+		t.Fatalf("unchanged failures reported as %s", result.Status)
+	}
+}
+
+func TestServiceGraphMixedEvidence(t *testing.T) {
+	graph := twoActiveNodeGraph(t)
+	entry := observation("e", true, "192.0.2.1", "https://entry.example/")
+	blocked := graphFailure("b", "192.0.2.1", "https://entry.example/")
+	media := observation("m", true, "198.51.100.7", "https://media.example/")
+	failed := graphFailure("f", "198.51.100.7", "https://media.example/")
+	pair := func(e, m observatory.ObservationResult) map[string][]observatory.ObservationResult {
+		return map[string][]observatory.ObservationResult{"ENTRY": {e}, "MEDIA": {m}}
+	}
+	for _, tc := range []struct {
+		name                  string
+		before, active, after observatory.ObservationResult
+		want                  ServiceGraphStatus
+	}{
+		{"already available", media, media, media, ServiceGraphVerifiedFixed},
+		{"still unavailable", failed, failed, failed, ServiceGraphStillFailing},
+		{"regressed", media, failed, media, ServiceGraphRegression},
+		{"also recovered without engine", failed, media, media, ServiceGraphInconclusive},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := aggregateServiceGraph(graph, pair(blocked, tc.before), pair(entry, tc.active), pair(blocked, tc.after), nil, 2)
+			if got.Status != tc.want {
+				t.Fatalf("got %s, want %s: %+v", got.Status, tc.want, got.Nodes)
+			}
+		})
+	}
+	healthy := pair(entry, media)
+	if got := aggregateServiceGraph(graph, healthy, healthy, healthy, nil, 2); got.Status != ServiceGraphInconclusive {
+		t.Fatalf("all nodes reachable without candidate: %s", got.Status)
+	}
+	control := classifyGraphControl(controlBaseline{observation: blocked, edge: selectedEdge(blocked)}, entry)
+	if got := aggregateServiceGraph(graph, pair(blocked, media), healthy, pair(blocked, media), []ControlResult{control}, 2); got.Status != ServiceGraphInconclusive {
+		t.Fatalf("unavailable control should prevent selection: %s", got.Status)
 	}
 }

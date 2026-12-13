@@ -14,7 +14,7 @@ for command in go node npm dpkg-deb; do
     fi
 done
 
-DEFAULT_VERSION="0.9.0"
+DEFAULT_VERSION="0.10.0"
 if [ -f "wails.json" ]; then
     DEFAULT_VERSION="$(node -p "require('./wails.json').info.productVersion")"
 fi
@@ -60,7 +60,7 @@ chmod 0644 "${DEB_DIR}/usr/lib/systemd/system/unbound.service"
 cp "README.md" "${DEB_DIR}/usr/share/doc/${PKG_NAME}/"
 cp "CHANGELOG.md" "${DEB_DIR}/usr/share/doc/${PKG_NAME}/"
 cp "LICENSE" "${DEB_DIR}/usr/share/doc/${PKG_NAME}/copyright"
-cp "engine/third_party/ZAPRET2_LICENSE.txt" "${DEB_DIR}/usr/share/doc/${PKG_NAME}/"
+cp "engine/third_party/ZAPRET2_LICENSE.txt" "engine/third_party/GOLUA_LICENSE.txt" "${DEB_DIR}/usr/share/doc/${PKG_NAME}/"
 
 cat > "${DEB_DIR}/DEBIAN/control" <<EOF
 Package: ${PKG_NAME}

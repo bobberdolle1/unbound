@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import { cn } from '../lib/cn';
 import { formatLog } from '../lib/format';
-import { generateLuaCode, parseLuaCode } from '../lib/lua';
+import { defaultLuaConfig, generateLuaCode, parseLuaCode } from '../lib/lua';
 
 describe('Frontend Lib Helpers', () => {
   describe('cn (classnames merger)', () => {
@@ -20,38 +20,21 @@ describe('Frontend Lib Helpers', () => {
   });
 
   describe('lua strategy builder', () => {
-    it('should generate valid Lua code with configuration comments', () => {
-      const config = { fakeBlob: 'fake_default_quic', pos: '1,midslip', fool: 'md5sig', ttl: 5 };
-      const lua = generateLuaCode(config);
-
-      expect(lua).toContain('-- Params: fakeBlob=fake_default_quic, pos=1,midslip, fool=md5sig, ttl=5');
-      expect(lua).toContain('desync.arg.pos = "1,midslip"');
-      expect(lua).toContain('desync.arg.fool = "md5sig"');
-      expect(lua).toContain('desync.arg.ip_ttl = 5');
-      expect(lua).toContain('desync.arg.blob = "fake_default_quic"');
+    it('preserves editable parameters through CRLF and rejects modified or unknown templates', () => {
+      const config = { pos: 'host', fakeBlob: 'tls_rnd', fool: 'tcp_md5', ttl: 12 } as const;
+      const code = generateLuaCode(config);
+      expect(parseLuaCode(code.replace(/\n/g, '\r\n'))).toEqual(config);
+      expect(parseLuaCode(code + 'print("custom")\n')).toBeNull();
+      expect(parseLuaCode(code.replace('pos=host', 'pos=2'))).toBeNull();
+      expect(parseLuaCode(code.replace('fake=tls_rnd', 'fake=constructor'))).toBeNull();
+      expect(parseLuaCode('-- Params: fakeBlob=fake_default_tls, pos=1, fool=none, ttl=0\nreturn 1')).toBeNull();
     });
 
-    it('should roundtrip parse generated Lua code correctly', () => {
-      const config = { fakeBlob: 'fake_http_request', pos: '2', fool: 'badseq', ttl: 12 };
-      const generated = generateLuaCode(config);
-      const parsed = parseLuaCode(generated);
-
-      expect(parsed.isAuto).toBe(true);
-      expect(parsed.fakeBlob).toBe('fake_http_request');
-      expect(parsed.pos).toBe('2');
-      expect(parsed.fool).toBe('badseq');
-      expect(parsed.ttl).toBe(12);
-    });
-
-    it('should return default fallback settings when parsing non-builder custom code', () => {
-      const customCode = 'function fake(ctx, desync) return 0 end';
-      const parsed = parseLuaCode(customCode);
-
-      expect(parsed.isAuto).toBe(false);
-      expect(parsed.fakeBlob).toBe('fake_default_tls');
-      expect(parsed.pos).toBe('1');
-      expect(parsed.fool).toBe('none');
-      expect(parsed.ttl).toBe(0);
+    it('rejects invalid limits and fake options without a fake', () => {
+      for (const ttl of [-1, 0.1, 13, NaN]) {
+        expect(() => generateLuaCode({ ...defaultLuaConfig, fakeBlob: 'fake_default_tls', ttl })).toThrow();
+      }
+      expect(() => generateLuaCode({ ...defaultLuaConfig, fool: 'badsum' })).toThrow();
     });
   });
 });

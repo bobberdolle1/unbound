@@ -11,30 +11,33 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
+
+	"unbound/engine/internal/configdir"
 )
 
 // tpwsPort is the local SOCKS5 listener port.
 const tpwsPort = "9888"
 
-// macProfile holds the DPI arguments and optional QUIC fallback policy for a
-// SOCKS-mode tpws profile. SOCKS mode is mutually exclusive with transparent
-// PF redirection: clients must send a SOCKS handshake to tpws themselves.
+// macProfile describes TCP traffic sent to the local SOCKS listener.
 type macProfile struct {
-	// BlockQUIC makes this profile request a narrowly scoped PF UDP/443 block.
-	// It is used only where TCP fallback is part of the profile's purpose.
-	BlockQUIC bool
 	// Args are passed to tpws. Do NOT include --port; Start adds it.
 	Args []string
+	// Only the HTTP(S) rules use hostname selectors. Non-web protocols
+	// on dedicated ports may not carry an HTTP Host or TLS SNI.
+	WebLists []string
 }
+
+var macWebLists = []string{"youtube.txt", "youtubeGV.txt", "discord.txt", "telegram.txt", "other.txt"}
 
 var macBuiltinProfiles = map[string]macProfile{
 	"Ultimate Bypass (Multi-Strategy)": {
-		BlockQUIC: true,
+		WebLists: macWebLists,
 		Args: []string{
 			"--bind-addr=127.0.0.1",
 			"--filter-tcp=80",
@@ -48,6 +51,7 @@ var macBuiltinProfiles = map[string]macProfile{
 		},
 	},
 	"Discord TCP Bypass (Web / Gateway)": {
+		WebLists: []string{"discord.txt"},
 		Args: []string{
 			"--bind-addr=127.0.0.1",
 			"--filter-tcp=443",
@@ -61,7 +65,7 @@ var macBuiltinProfiles = map[string]macProfile{
 		},
 	},
 	"YouTube QUIC Aggressive": {
-		BlockQUIC: true,
+		WebLists: []string{"youtube.txt", "youtubeGV.txt"},
 		Args: []string{
 			"--bind-addr=127.0.0.1",
 			"--filter-tcp=80",
@@ -75,6 +79,7 @@ var macBuiltinProfiles = map[string]macProfile{
 		},
 	},
 	"Telegram API Bypass": {
+		WebLists: []string{"telegram.txt"},
 		Args: []string{
 			"--bind-addr=127.0.0.1",
 			"--filter-tcp=443",
@@ -87,6 +92,7 @@ var macBuiltinProfiles = map[string]macProfile{
 		},
 	},
 	"Standard HTTPS/QUIC": {
+		WebLists: macWebLists,
 		Args: []string{
 			"--bind-addr=127.0.0.1",
 			"--filter-tcp=443",
@@ -95,6 +101,7 @@ var macBuiltinProfiles = map[string]macProfile{
 		},
 	},
 	"HTTP + HTTPS Split": {
+		WebLists: macWebLists,
 		Args: []string{
 			"--bind-addr=127.0.0.1",
 			"--filter-tcp=80",
@@ -106,6 +113,41 @@ var macBuiltinProfiles = map[string]macProfile{
 			"--disorder",
 		},
 	},
+}
+
+func (p macProfile) socksArgs(port string) ([]string, error) {
+	args := []string{"--socks", "--port=" + port}
+	if len(p.WebLists) == 0 {
+		return append(args, p.Args...), nil
+	}
+	dir, err := configdir.GetListsDir()
+	if err != nil {
+		return nil, err
+	}
+	lists := make([]string, 0, len(p.WebLists))
+	for _, name := range p.WebLists {
+		path := filepath.Join(dir, name)
+		info, err := os.Lstat(path)
+		if err != nil {
+			return nil, err
+		}
+		if !info.Mode().IsRegular() {
+			return nil, fmt.Errorf("invalid tpws hostlist: %s", name)
+		}
+		if info.Size() > 0 {
+			lists = append(lists, "--hostlist="+path)
+		}
+	}
+	if len(lists) == 0 {
+		return nil, errors.New("tpws: все списки доменов профиля пусты")
+	}
+	for _, arg := range p.Args {
+		args = append(args, arg)
+		if arg == "--filter-tcp=80" || arg == "--filter-tcp=443" {
+			args = append(args, lists...)
+		}
+	}
+	return args, nil
 }
 
 // macProfileOrder keeps the UI dropdown stable; ranging over the map would
@@ -122,66 +164,78 @@ var macProfileOrder = []string{
 type ZapretMacOSProvider struct {
 	mu sync.Mutex
 
-	status           Status
-	logs             []string
-	cmd              *exec.Cmd
-	cancel           context.CancelFunc
-	binPath          string
-	currentProfile   string
-	modifiedServices []socksProxyState
-	customProfiles   map[string][]string
-	customOrder      []string
+	status         Status
+	logs           []string
+	cmd            *exec.Cmd
+	cancel         context.CancelFunc
+	binPath        string
+	currentProfile string
+	previousSocks  *socksRestore
+	customProfiles map[string][]string
+	customOrder    []string
 
 	statusCallback func(Status)
 	logCallback    func(string)
 }
 
-// getActiveNetworkServices returns the service bound to the default-route
-// interface. Configuring inactive hardware and virtual VPN services creates
-// stale proxy settings without helping the active network path.
-func getActiveNetworkServices() []string {
-	route, err := exec.Command("route", "-n", "get", "default").Output()
+// Never guess a service when the default route is a tunnel or ambiguous.
+func activeSocksService() (string, error) {
+	route, err := exec.Command("/sbin/route", "-n", "get", "default").Output()
 	if err != nil {
-		return []string{"Wi-Fi"}
+		return "", fmt.Errorf("read default route: %w", err)
 	}
+	order, err := exec.Command("/usr/sbin/networksetup", "-listnetworkserviceorder").Output()
+	if err != nil {
+		return "", fmt.Errorf("read network services: %w", err)
+	}
+	return socksServiceForRoute(string(route), string(order))
+}
 
+func socksServiceForRoute(route, order string) (string, error) {
 	var device string
-	for _, line := range strings.Split(string(route), "\n") {
-		field := strings.TrimSpace(line)
-		if strings.HasPrefix(field, "interface:") {
-			device = strings.TrimSpace(strings.TrimPrefix(field, "interface:"))
+	for _, line := range strings.Split(route, "\n") {
+		if value, ok := strings.CutPrefix(strings.TrimSpace(line), "interface:"); ok {
+			device = strings.TrimSpace(value)
 			break
 		}
 	}
 	if device == "" {
-		return []string{"Wi-Fi"}
+		return "", errors.New("no interface on the default route")
 	}
 
-	out, err := exec.Command("networksetup", "-listnetworkserviceorder").Output()
-	if err != nil {
-		return []string{"Wi-Fi"}
-	}
-
-	var service string
-	for _, line := range strings.Split(string(out), "\n") {
+	var service, match string
+	for _, line := range strings.Split(order, "\n") {
 		line = strings.TrimSpace(line)
-		if strings.HasPrefix(line, "(") && !strings.Contains(line, "Hardware Port:") {
-			parts := strings.SplitN(line, ") ", 2)
-			if len(parts) == 2 {
-				service = strings.TrimPrefix(strings.TrimSpace(parts[1]), "*")
+		if strings.HasPrefix(line, "(Hardware Port:") {
+			if service != "" && strings.HasSuffix(line, ", Device: "+device+")") {
+				if match != "" {
+					return "", fmt.Errorf("multiple network services for %s", device)
+				}
+				match = service
 			}
+			service = ""
 			continue
 		}
-		if service != "" && strings.Contains(line, "Device: "+device) {
-			return []string{service}
+		service = ""
+		entry, ok := strings.CutPrefix(line, "(")
+		if !ok {
+			continue
+		}
+		index, name, ok := strings.Cut(entry, ") ")
+		if !ok || strings.HasPrefix(name, "*") || strings.HasPrefix(name, "-") {
+			continue
+		}
+		if _, err := strconv.Atoi(index); err == nil {
+			service = name
 		}
 	}
-	return []string{"Wi-Fi"}
+	if match == "" {
+		return "", fmt.Errorf("no active network service for %s", device)
+	}
+	return match, nil
 }
 
-// socksProxyState is the complete SOCKS setting for a service before UNBOUND
-// changes it. Only a captured state may be restored; this prevents shutdown
-// from clearing an unrelated user proxy configuration.
+// Only unauthenticated SOCKS settings can be round-tripped by networksetup.
 type socksProxyState struct {
 	Service string
 	Enabled bool
@@ -190,7 +244,7 @@ type socksProxyState struct {
 }
 
 func snapshotSystemSocks(service string) (socksProxyState, error) {
-	out, err := exec.Command("networksetup", "-getsocksfirewallproxy", service).Output()
+	out, err := exec.Command("/usr/sbin/networksetup", "-getsocksfirewallproxy", service).Output()
 	if err != nil {
 		return socksProxyState{}, err
 	}
@@ -216,6 +270,10 @@ func parseSystemSocksOutput(service, output string) (socksProxyState, error) {
 			default:
 				return socksProxyState{}, fmt.Errorf("unexpected SOCKS enabled state for %s: %q", service, value)
 			}
+		case "Authenticated Proxy Enabled":
+			if strings.TrimSpace(value) != "0" {
+				return socksProxyState{}, fmt.Errorf("cannot safely replace authenticated SOCKS proxy on %s", service)
+			}
 		case "Server":
 			state.Host = strings.TrimSpace(value)
 		case "Port":
@@ -225,50 +283,89 @@ func parseSystemSocksOutput(service, output string) (socksProxyState, error) {
 	if !sawEnabled {
 		return socksProxyState{}, fmt.Errorf("missing SOCKS enabled state for %s", service)
 	}
-	if state.Enabled && (state.Host == "" || state.Port == "") {
-		return socksProxyState{}, fmt.Errorf("incomplete enabled SOCKS state for %s", service)
+	if state.Enabled || state.Host != "" {
+		port, err := strconv.ParseUint(state.Port, 10, 16)
+		if state.Host == "" || err != nil || port == 0 {
+			return socksProxyState{}, fmt.Errorf("incomplete SOCKS state for %s", service)
+		}
 	}
 	return state, nil
 }
 
-func enableSystemSocks(port string) []socksProxyState {
-	var modified []socksProxyState
-	for _, service := range getActiveNetworkServices() {
-		state, err := snapshotSystemSocks(service)
-		if err != nil {
-			continue
-		}
-		if err := exec.Command("networksetup", "-setsocksfirewallproxy", service, "127.0.0.1", port).Run(); err != nil {
-			continue
-		}
-		if err := exec.Command("networksetup", "-setsocksfirewallproxystate", service, "on").Run(); err != nil {
-			restoreSystemSocks([]socksProxyState{state})
-			continue
-		}
-		modified = append(modified, state)
+func prepareSystemSocks() (socksProxyState, error) {
+	service, err := activeSocksService()
+	if err != nil {
+		return socksProxyState{}, err
 	}
-	return modified
+	state, err := snapshotSystemSocks(service)
+	if err != nil {
+		return socksProxyState{}, err
+	}
+	if state.Enabled {
+		return socksProxyState{}, fmt.Errorf("SOCKS proxy already enabled on %s; refusing to replace it", service)
+	}
+	return state, nil
 }
 
-func restoreSystemSocks(states []socksProxyState) {
-	for _, state := range states {
-		if state.Host != "" && state.Port != "" {
-			_ = exec.Command("networksetup", "-setsocksfirewallproxy", state.Service, state.Host, state.Port).Run()
-		}
-		enabled := "off"
-		if state.Enabled {
-			enabled = "on"
-		}
-		_ = exec.Command("networksetup", "-setsocksfirewallproxystate", state.Service, enabled).Run()
+func setSocks(args ...string) error {
+	if err := exec.Command("/usr/sbin/networksetup", args...).Run(); err != nil {
+		return fmt.Errorf("networksetup %s on %s: %w", args[0], args[1], err)
 	}
+	return nil
 }
 
-func socksProxyServiceNames(states []socksProxyState) []string {
-	names := make([]string, 0, len(states))
-	for _, state := range states {
-		names = append(names, state.Service)
+func (s socksProxyState) owned() bool {
+	return s.Host == "127.0.0.1" && s.Port == tpwsPort
+}
+
+type socksRestore struct {
+	saved         socksProxyState
+	endpointReset bool
+}
+
+// Setting a server can turn SOCKS back on. Remember that intermediate state
+// so a failed final disable is retried without resetting a newer proxy.
+func (r *socksRestore) restore(read func(string) (socksProxyState, error), write func(...string) error) error {
+	saved := r.saved
+	current, err := read(saved.Service)
+	if err != nil {
+		return err
 	}
-	return names
+	if r.endpointReset {
+		if current.Host != saved.Host || current.Port != saved.Port {
+			return nil
+		}
+	} else {
+		if !current.owned() {
+			return nil
+		}
+		if current.Enabled {
+			if err := write("-setsocksfirewallproxystate", saved.Service, "off"); err != nil {
+				return err
+			}
+		}
+		if saved.Host != "" && !saved.owned() {
+			if err := write("-setsocksfirewallproxy", saved.Service, saved.Host, saved.Port); err != nil {
+				return err
+			}
+			r.endpointReset = true
+		}
+	}
+	if r.endpointReset {
+		return write("-setsocksfirewallproxystate", saved.Service, "off")
+	}
+	return nil
+}
+
+func (e *ZapretMacOSProvider) restoreSocksLocked() error {
+	if e.previousSocks == nil {
+		return nil
+	}
+	if err := e.previousSocks.restore(snapshotSystemSocks, setSocks); err != nil {
+		return err
+	}
+	e.previousSocks = nil
+	return nil
 }
 
 // NewZapretMacOSProvider builds the macOS engine provider.
@@ -421,9 +518,10 @@ func (e *ZapretMacOSProvider) resolveProfile(name string) (macProfile, error) {
 		}
 	}
 
-	// Safe fallback to default profile if requested profile is not found
-	if def, ok := macBuiltinProfiles["Ultimate Bypass (Multi-Strategy)"]; ok {
-		return def, nil
+	// Only an omitted profile requests the default. A typo must never
+	// start tpws and replace the system proxy with a different strategy.
+	if nameTrimmed == "" {
+		return macBuiltinProfiles["Ultimate Bypass (Multi-Strategy)"], nil
 	}
 
 	return macProfile{}, fmt.Errorf("профиль не найден: %s", name)
@@ -512,8 +610,11 @@ func (e *ZapretMacOSProvider) Start(ctx context.Context, profileName string) err
 
 	e.setStatusLocked(StatusStarting)
 
-	// tpws args: run in SOCKS5 proxy mode on tpwsPort, then DPI desync flags.
-	args := append([]string{"--socks", "--port=" + tpwsPort}, profile.Args...)
+	args, err := profile.socksArgs(tpwsPort)
+	if err != nil {
+		e.setStatusLocked(StatusError)
+		return fmt.Errorf("prepare tpws hostlists: %w", err)
+	}
 
 	e.addLogLocked(fmt.Sprintf("[%s] Запускаем tpws (SOCKS5), профиль: %s", e.Name(), profileName))
 	e.addLogLocked(fmt.Sprintf("  Команда: tpws %s", strings.Join(args, " ")))
@@ -541,6 +642,18 @@ func (e *ZapretMacOSProvider) Start(ctx context.Context, profileName string) err
 		return err
 	}
 
+	if err := e.restoreSocksLocked(); err != nil {
+		cancel()
+		e.setStatusLocked(StatusError)
+		return fmt.Errorf("restore previous SOCKS settings: %w", err)
+	}
+	saved, err := prepareSystemSocks()
+	if err != nil {
+		cancel()
+		e.setStatusLocked(StatusError)
+		return fmt.Errorf("prepare system SOCKS: %w", err)
+	}
+
 	if err := cmd.Start(); err != nil {
 		cancel()
 		e.addLogLocked("Ошибка запуска tpws: " + err.Error())
@@ -548,18 +661,30 @@ func (e *ZapretMacOSProvider) Start(ctx context.Context, profileName string) err
 		return fmt.Errorf("не удалось запустить %s: %w", e.binPath, err)
 	}
 
+	e.previousSocks = &socksRestore{saved: saved}
+	err = setSocks("-setsocksfirewallproxy", saved.Service, "127.0.0.1", tpwsPort)
+	if err == nil {
+		err = setSocks("-setsocksfirewallproxystate", saved.Service, "on")
+	}
+	if err == nil {
+		var applied socksProxyState
+		applied, err = snapshotSystemSocks(saved.Service)
+		if err == nil && (!applied.Enabled || !applied.owned()) {
+			err = errors.New("system SOCKS proxy was not applied")
+		}
+	}
+	if err != nil {
+		cancel()
+		_ = cmd.Wait()
+		e.setStatusLocked(StatusError)
+		return errors.Join(err, e.restoreSocksLocked())
+	}
+
 	e.cmd = cmd
 	e.cancel = cancel
 	e.currentProfile = profileName
 	e.setStatusLocked(StatusRunning)
-	e.addLogLocked("tpws активен. Активируем системный SOCKS5 прокси...")
-
-	// Enable the SOCKS proxy only for the active default-route service, after
-	// capturing its exact prior state for restoration on every stop path.
-	e.modifiedServices = enableSystemSocks(tpwsPort)
-	if len(e.modifiedServices) > 0 {
-		e.addLogLocked(fmt.Sprintf("Системный SOCKS5 прокси включен для: %s (127.0.0.1:%s)", strings.Join(socksProxyServiceNames(e.modifiedServices), ", "), tpwsPort))
-	}
+	e.addLogLocked(fmt.Sprintf("Системный SOCKS5 прокси включен для: %s (127.0.0.1:%s)", saved.Service, tpwsPort))
 
 	go e.pipeToLogs(stdout, "")
 	go e.pipeToLogs(stderr, "[stderr] ")
@@ -585,13 +710,15 @@ func (e *ZapretMacOSProvider) reap(cmd *exec.Cmd, profileName string) {
 		return // a newer Start() already replaced this process
 	}
 
-	restoreSystemSocks(e.modifiedServices)
-	e.modifiedServices = nil
+	restoreErr := e.restoreSocksLocked()
 	e.cmd = nil
 	e.cancel = nil
 	e.currentProfile = ""
 
 	switch {
+	case restoreErr != nil:
+		e.addLogLocked("Ошибка восстановления SOCKS: " + restoreErr.Error())
+		e.setStatusLocked(StatusError)
 	case err == nil:
 		e.addLogLocked("tpws остановлен.")
 		e.setStatusLocked(StatusStopped)
@@ -606,13 +733,15 @@ func (e *ZapretMacOSProvider) reap(cmd *exec.Cmd, profileName string) {
 func (e *ZapretMacOSProvider) Stop() error {
 	e.mu.Lock()
 
-	restoreSystemSocks(e.modifiedServices)
-	e.modifiedServices = nil
-
+	restoreErr := e.restoreSocksLocked()
 	if e.cmd == nil || e.cmd.Process == nil {
-		e.setStatusLocked(StatusStopped)
+		if restoreErr != nil {
+			e.setStatusLocked(StatusError)
+		} else {
+			e.setStatusLocked(StatusStopped)
+		}
 		e.mu.Unlock()
-		return nil
+		return restoreErr
 	}
 
 	cmd := e.cmd
@@ -646,7 +775,7 @@ func (e *ZapretMacOSProvider) Stop() error {
 	if cancel != nil {
 		cancel()
 	}
-	return nil
+	return restoreErr
 }
 
 // ──────────────────────────────────────────────────────────────────────────────

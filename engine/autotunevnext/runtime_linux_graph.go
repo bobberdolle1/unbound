@@ -33,11 +33,6 @@ import (
 // LinuxGraphExecutor owns all machine mutation for one bounded Linux graph.
 type LinuxGraphExecutor struct {
 	runtime *LinuxRuntime
-
-	mode  string
-	spec  LinuxNFQueueSpec
-	proc  *linuxCandidate
-	table string
 }
 
 // BuildLinuxGraphSpec folds every active node's edges into one exact spec.
@@ -199,14 +194,12 @@ func (e *LinuxGraphExecutor) ActivateGraph(ctx context.Context, activation Servi
 	e.runtime.active = active
 	e.runtime.mu.Unlock()
 
-	e.mode, e.spec, e.table, e.proc = mode, spec, table, active
 	if err := e.runtime.applyRule(ctx, mode, spec); err != nil {
 		e.runtime.mu.Lock()
 		if e.runtime.active == active {
 			e.runtime.active = nil
 		}
 		e.runtime.mu.Unlock()
-		e.proc, e.table = nil, ""
 		return err
 	}
 	active.ruleInstalled = true
@@ -251,21 +244,25 @@ func (e *LinuxGraphExecutor) ActivateGraph(ctx context.Context, activation Servi
 // VerifyActiveGraph proves the owned table still carries exactly the intended
 // union: process alive and each family's exact set intact.
 func (e *LinuxGraphExecutor) VerifyActiveGraph(ctx context.Context, activation ServiceGraphActivation) error {
-	active := e.proc
-	if active == nil || active.cmd == nil || active.cmd.Process == nil {
+	e.runtime.mu.Lock()
+	active := e.runtime.active
+	if active == nil || active.cleaning || active.cmd == nil || active.cmd.Process == nil {
+		e.runtime.mu.Unlock()
 		return fmt.Errorf("no owned graph activation")
 	}
+	e.runtime.mu.Unlock()
 	if err := active.cmd.Process.Signal(syscall.Signal(0)); err != nil {
 		return fmt.Errorf("owned graph process is not alive: %w", err)
 	}
-	if err := e.runtime.verifyRule(ctx, e.mode, e.spec); err != nil {
+	spec := active.spec
+	if err := e.runtime.verifyRule(ctx, active.mode, spec); err != nil {
 		return err
 	}
-	want, err := BuildLinuxGraphSpec(activation.Graph, activation.Capture, e.spec.Table, e.spec.Queue, e.spec.Marker)
+	want, err := BuildLinuxGraphSpec(activation.Graph, activation.Capture, spec.Table, spec.Queue, spec.Marker)
 	if err != nil {
 		return err
 	}
-	if !sameIPSet(want.IPv4Edges, e.spec.IPv4Edges) || !sameIPSet(want.IPv6Edges, e.spec.IPv6Edges) {
+	if !sameIPSet(want.IPv4Edges, spec.IPv4Edges) || !sameIPSet(want.IPv6Edges, spec.IPv6Edges) {
 		return fmt.Errorf("active graph address set changed since activation")
 	}
 	return nil
@@ -274,30 +271,23 @@ func (e *LinuxGraphExecutor) VerifyActiveGraph(ctx context.Context, activation S
 // CommitGraph detaches the bounded experiment cancellation context so a committed
 // runtime survives Apply, applying the PR60 lesson to graphs.
 func (e *LinuxGraphExecutor) CommitGraph(activation ServiceGraphActivation) error {
-	if e.proc == nil {
+	e.runtime.mu.Lock()
+	defer e.runtime.mu.Unlock()
+	active := e.runtime.active
+	if active == nil || active.cleaning || !active.processStarted {
 		return fmt.Errorf("no owned graph activation to commit")
 	}
-	e.proc.cancel = func() {}
+	active.cancel = func() {}
 	return nil
 }
 
 // Deactivate removes the owned table and stops the owned process. It never
 // touches foreign firewall state.
 func (e *LinuxGraphExecutor) Deactivate(ctx context.Context) error {
-	active := e.proc
-	if active == nil {
-		return nil
-	}
+	// Only the runtime knows whether a previous teardown still needs a retry.
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), e.runtime.cleanupTimeout())
 	defer cancel()
-	// The runtime must tear the activation down BEFORE any pointer is cleared.
-	// LinuxRuntime.Deactivate resolves the owned process and its nft table
-	// through e.active; clearing e.active first made the delegate a no-op, so
-	// Suspend, Revert and every rollback path left a live nfqws2 and a live nft
-	// table behind on an ordinary working machine.
-	err := e.runtime.Deactivate(cleanupCtx)
-	e.proc, e.table = nil, ""
-	return err
+	return e.runtime.Deactivate(cleanupCtx)
 }
 
 func (e *LinuxGraphExecutor) Restore(ctx context.Context, snapshot StateSnapshot) error {

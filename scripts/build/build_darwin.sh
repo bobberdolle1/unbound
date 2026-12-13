@@ -164,7 +164,7 @@ ZIP_PATH="$DIST_DIR/$ZIP_NAME"
 rm -f "$PKG_PATH" "$DMG_PATH" "$ZIP_PATH"
 
 echo "[INFO] 1/3: Building native macOS installer package: $PKG_NAME..."
-"$SCRIPT_DIR/build_pkg.sh" "$STAGE_APP" "$PKG_PATH" "$VERSION"
+bash "$SCRIPT_DIR/build_pkg.sh" "$STAGE_APP" "$PKG_PATH" "$VERSION"
 
 echo "[INFO] 2/3: Packaging universal DMG: $DMG_NAME..."
 DMG_STAGE="$(mktemp -d)"

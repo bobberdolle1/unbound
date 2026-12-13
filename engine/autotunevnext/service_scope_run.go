@@ -11,7 +11,6 @@ import (
 	"unbound/engine/backendcap"
 	"unbound/engine/observatory"
 	"unbound/engine/planner"
-	"unbound/engine/strategyir"
 )
 
 // RunServiceScopeCoordinated is the production service-scope entrypoint.
@@ -95,17 +94,26 @@ func RunServiceScope(ctx context.Context, request Request, scope ServiceScopeSna
 		}
 		experiment := runServiceScopeCandidate(experimentCtx, request, scope, policy, observer, executor, preflight, assets, snapshot, controls, input)
 		result.Experiments = append(result.Experiments, experiment)
-		if experiment.ScopeValidation.Status == ServiceScopeVerifiedFixed {
-			result.ServiceScope = experiment.ScopeValidation
-		}
 		if experiment.Outcome == OutcomeLifecycleFailure {
 			result.Status = StatusLifecycleFailed
 			return result
 		}
+		// Selection is first verified in planner order. No later experiment
+		// can improve it, and each requires another privileged activation.
+		if experiment.Outcome == OutcomeVerifiedFixed && experiment.ScopeValidation.Status == ServiceScopeVerifiedFixed && ctx.Err() == nil {
+			result.SelectedStrategyID = experiment.StrategyID
+			result.SelectedFingerprint = experiment.Fingerprint
+			result.SelectionReason = string(ServiceScopeVerifiedFixed)
+			result.ServiceScope = experiment.ScopeValidation
+			result.Status = StatusCompletedSelected
+			return result
+		}
 	}
-	selectServiceScopeCandidate(&result)
-	if result.SelectedStrategyID != "" {
-		result.Status = StatusCompletedSelected
+	if ctx.Err() != nil {
+		result.Status = StatusCancelled
+	} else if experimentCtx.Err() != nil {
+		result.Status = StatusInconclusive
+		result.Limitations = append(result.Limitations, "DURATION_BUDGET_EXHAUSTED")
 	} else {
 		result.Status = StatusCompletedNoVerifiedCandidate
 	}
@@ -254,6 +262,9 @@ func runServiceScopeCandidate(ctx context.Context, request Request, scope Servic
 		}
 	}()
 	if err := session.Activate(ctx, candidate); err != nil {
+		if err == ctx.Err() {
+			return inconclusive(experiment, "ACTIVATION_INTERRUPTED", err)
+		}
 		experiment.Outcome = OutcomeLifecycleFailure
 		experiment.RejectionReasons = append(experiment.RejectionReasons, Reason{Code: "ACTIVATION_FAILED", Detail: err.Error()})
 		return experiment
@@ -347,13 +358,3 @@ func classifyScopeEdge(before, active, after observatory.ObservationResult) Edge
 		return EdgeInconclusive
 	}
 }
-func selectServiceScopeCandidate(result *Result) {
-	for _, experiment := range result.Experiments {
-		if experiment.ScopeValidation.Status == ServiceScopeVerifiedFixed {
-			result.SelectedStrategyID, result.SelectedFingerprint, result.SelectionReason, result.ServiceScope = experiment.StrategyID, experiment.Fingerprint, "SERVICE_SCOPE_VERIFIED_FIXED", experiment.ScopeValidation
-			return
-		}
-	}
-}
-
-var _ = strategyir.Strategy{}

@@ -3,78 +3,58 @@
 package main
 
 import (
-	"fmt"
-	"os/exec"
+	"net"
+	"regexp"
 	"strings"
-
-	"unbound/engine"
 )
 
-// activeNetworkServices returns the enabled network services, in the order
-// macOS prefers them. Entries prefixed with "*" are disabled and are skipped;
-// the first line of the output is a human-readable header, not a service.
-func activeNetworkServices() ([]string, error) {
-	out, err := exec.Command("networksetup", "-listallnetworkservices").Output()
-	if err != nil {
-		return nil, fmt.Errorf("не удалось получить список сетевых служб: %w", err)
-	}
+const networkSetup = "/usr/sbin/networksetup"
 
-	lines := strings.Split(strings.TrimSpace(string(out)), "\n")
-	var services []string
-	for i, line := range lines {
-		if i == 0 || strings.HasPrefix(line, "*") || strings.TrimSpace(line) == "" {
-			continue
+var serviceOrder = regexp.MustCompile(`(?m)^\([0-9]+\) ([^\n]+)\n\(Hardware Port: [^\n]+, Device: (en[0-9]+)\)$`)
+
+func queryDNS() ([]dnsAdapter, error) {
+	order, err := runDNSCommand(networkSetup, "-listnetworkserviceorder")
+	if err != nil {
+		return nil, err
+	}
+	interfaces, err := net.Interfaces()
+	if err != nil {
+		return nil, err
+	}
+	active := map[string]string{}
+	for _, i := range interfaces {
+		if i.Flags&net.FlagUp != 0 && i.Flags&net.FlagRunning != 0 && len(i.HardwareAddr) != 0 {
+			active[i.Name] = i.HardwareAddr.String()
 		}
-		services = append(services, strings.TrimSpace(line))
 	}
-	if len(services) == 0 {
-		return nil, fmt.Errorf("активные сетевые службы не найдены")
-	}
-	return services, nil
+	return macDNSAdapters(order, active)
 }
 
-func setSecureDNSImpl(enabled bool) error {
-	services, err := activeNetworkServices()
-	if err != nil {
-		return err
-	}
-
-	// "Empty" is networksetup's sentinel for "revert to the DHCP-supplied
-	// resolvers"; passing no argument at all is a syntax error.
-	servers := []string{"Empty"}
-	if enabled {
-		servers = engine.SecureDNSServers
-	}
-
-	var failures []string
-	applied := 0
-	for _, service := range services {
-		args := append([]string{"-setdnsservers", service}, servers...)
-		if out, err := exec.Command("networksetup", args...).CombinedOutput(); err != nil {
-			failures = append(failures, fmt.Sprintf("%s: %s", service, strings.TrimSpace(string(out))))
+func macDNSAdapters(order string, active map[string]string) ([]dnsAdapter, error) {
+	var adapters []dnsAdapter
+	for _, m := range serviceOrder.FindAllStringSubmatch(order, -1) {
+		name, device := m[1], m[2]
+		if active[device] == "" || strings.HasPrefix(name, "-") || strings.HasPrefix(name, "*") {
 			continue
 		}
-		applied++
-	}
-
-	if applied == 0 {
-		return fmt.Errorf("не удалось настроить DNS ни для одной службы: %s", strings.Join(failures, "; "))
-	}
-	return nil
-}
-
-func isSecureDNSEnabledImpl() bool {
-	services, err := activeNetworkServices()
-	if err != nil {
-		return false
-	}
-
-	primary := engine.SecureDNSServers[0]
-	for _, service := range services {
-		out, err := exec.Command("networksetup", "-getdnsservers", service).Output()
-		if err == nil && strings.Contains(string(out), primary) {
-			return true
+		out, err := runDNSCommand(networkSetup, "-getdnsservers", name)
+		if err != nil {
+			return nil, err
 		}
+		current := dnsConfig{Servers: strings.Fields(out)}
+		if strings.HasPrefix(out, "There aren't any DNS Servers set on ") {
+			current = dnsConfig{Auto: true}
+		}
+		adapters = append(adapters, dnsAdapter{id: "mac:" + active[device] + ":" + device + ":" + name, current: current, write: func(next dnsConfig) error {
+			args := []string{"-setdnsservers", name}
+			if next.Auto {
+				args = append(args, "Empty")
+			} else {
+				args = append(args, next.Servers...)
+			}
+			_, err := runDNSCommand(networkSetup, args...)
+			return err
+		}})
 	}
-	return false
+	return adapters, nil
 }

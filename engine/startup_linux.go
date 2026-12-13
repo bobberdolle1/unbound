@@ -3,6 +3,7 @@
 package engine
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -29,6 +30,19 @@ func autostartPath() (string, error) {
 	return filepath.Join(configHome, "autostart", linuxAutostartFile), nil
 }
 
+func desktopCommand(path string, minimized bool) (string, error) {
+	if strings.ContainsAny(path, "\r\n") {
+		return "", errors.New("invalid desktop executable path")
+	}
+	// Exec has its own quoting rules, followed by desktop string escaping.
+	path = strings.NewReplacer(`\`, `\\\\`, `"`, `\\"`, "`", "\\\\`", `$`, `\\$`, `%`, `%%`).Replace(path)
+	cmd := `"` + path + `"`
+	if minimized {
+		cmd += " --tray"
+	}
+	return cmd, nil
+}
+
 func EnableAutoStart() error {
 	exePath, err := os.Executable()
 	if err != nil {
@@ -46,15 +60,23 @@ func EnableAutoStart() error {
 		return err
 	}
 
+	s, err := GetSettings()
+	if err != nil {
+		return err
+	}
+	cmd, err := desktopCommand(exePath, s.StartMinimized)
+	if err != nil {
+		return err
+	}
 	entry := "[Desktop Entry]\n" +
 		"Type=Application\n" +
 		"Name=Unbound\n" +
 		"Comment=DPI bypass engine\n" +
-		"Exec=" + exePath + " --tray\n" +
+		"Exec=" + cmd + "\n" +
 		"Terminal=false\n" +
 		"X-GNOME-Autostart-enabled=true\n"
 
-	if err := os.WriteFile(path, []byte(entry), 0o644); err != nil {
+	if err := WritePrivateFile(path, []byte(entry)); err != nil {
 		return err
 	}
 
@@ -128,8 +150,15 @@ func SelfHealAutoStart() (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	absExe, _ := filepath.Abs(exe)
-	if !info.Exists || !strings.Contains(info.Executable, absExe) {
+	absExe, err := filepath.Abs(exe)
+	if err != nil {
+		return false, err
+	}
+	expected, err := desktopCommand(absExe, settings.StartMinimized)
+	if err != nil {
+		return false, err
+	}
+	if !info.Exists || info.Executable != expected {
 		if err := EnableAutoStart(); err != nil {
 			return false, err
 		}

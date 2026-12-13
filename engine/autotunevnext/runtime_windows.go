@@ -5,6 +5,7 @@ package autotunevnext
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"os/exec"
 	"path/filepath"
@@ -39,15 +40,15 @@ type WindowsRuntime struct {
 }
 
 type windowsCandidate struct {
-	cmd         *exec.Cmd
-	done        chan struct{}
-	ready       chan struct{}
-	cancel      context.CancelFunc
-	job         windows.Handle
-	jobClosed   bool
-	cleaning    bool
-	driverOwned bool
-	pid         int
+	cmd           *exec.Cmd
+	done          chan struct{}
+	ready         chan struct{}
+	cancel        context.CancelFunc
+	job           windows.Handle
+	jobClosed     bool
+	cleanupMu     sync.Mutex
+	cleanupDriver func() error
+	pid           int
 }
 
 func NewWindowsRuntime(options RuntimeOptions) (*WindowsRuntime, error) {
@@ -98,12 +99,11 @@ func (e *WindowsRuntime) Check(_ context.Context, request HostPreflightRequest) 
 	if request.Requirements.TCPTimestamps == engine.TimestampsRequired && !runtimeTimestampsActive() {
 		return unsupported("TCP_TIMESTAMPS_REQUIRED")
 	}
-	driverActive, err := windowsWinDivertRunning()
-	if err != nil {
+	if err := providers.CheckWinDivert(e.opts.Assets.BinDir); err != nil {
+		if errors.Is(err, providers.ErrWinDivertCollision) {
+			return unsupported("WINDIVERT_OWNERSHIP_COLLISION")
+		}
 		return errored("WINDIVERT_STATE_UNAVAILABLE", err)
-	}
-	if driverActive {
-		return unsupported("WINDIVERT_OWNERSHIP_COLLISION")
 	}
 	e.mu.Lock()
 	active := e.active != nil
@@ -166,13 +166,6 @@ func (e *WindowsRuntime) Activate(ctx context.Context, candidate ExecutableCandi
 	args = append(args, "--wf-raw-filter="+filter)
 	args = append(args, plan.EngineArgv...)
 
-	driverActive, err := windowsWinDivertRunning()
-	if err != nil {
-		return fmt.Errorf("inspect WinDivert ownership before activation: %w", err)
-	}
-	if driverActive {
-		return fmt.Errorf("WinDivert is already active; refusing to claim shared capture state")
-	}
 	e.mu.Lock()
 	if e.active != nil {
 		e.mu.Unlock()
@@ -200,21 +193,27 @@ func (e *WindowsRuntime) Activate(ctx context.Context, candidate ExecutableCandi
 		e.mu.Unlock()
 		return err
 	}
-	if err := cmd.Start(); err != nil {
+	cleanupDriver, err := providers.StartWinDivert(cmd, e.cleanupTimeout())
+	if err != nil {
+		_ = stdout.Close()
+		_ = stderr.Close()
 		_ = windows.CloseHandle(job)
 		cancel()
 		e.mu.Unlock()
 		return fmt.Errorf("start verified winws2: %w", err)
 	}
-	active := &windowsCandidate{cmd: cmd, done: make(chan struct{}), ready: make(chan struct{}, 1), cancel: cancel, job: job, driverOwned: true, pid: cmd.Process.Pid}
+	active := &windowsCandidate{cmd: cmd, done: make(chan struct{}), ready: make(chan struct{}, 1), cancel: cancel, job: job, cleanupDriver: cleanupDriver, pid: cmd.Process.Pid}
 	e.active = active
 	e.ownedPIDs[active.pid] = struct{}{}
+	// Attach before Wait can release the child handle and before Deactivate
+	// can close the job. A numeric PID alone is not a lasting identity.
+	attachErr := e.attachProcess(job, active.pid)
 	e.mu.Unlock()
 	go windowsReadReady(stdout, active.ready)
 	go windowsReadReady(stderr, active.ready)
 	go func() { _ = cmd.Wait(); close(active.done) }()
-	if err := e.attachProcess(job, active.pid); err != nil {
-		return e.postStartFailure(ctx, active, fmt.Errorf("attach owned winws2 to crash guard job: %w", err))
+	if attachErr != nil {
+		return e.postStartFailure(active, fmt.Errorf("attach owned winws2 to crash guard job: %w", attachErr))
 	}
 	e.opts.emit(PhysicalLog{Backend: string(backendcap.Zapret2Windows), StrategyID: candidate.Strategy.ID, Fingerprint: shortFingerprint(candidate.Fingerprint), Edge: candidate.TargetEdge.String(), Phase: "STARTING", PID: active.pid})
 	select {
@@ -222,22 +221,17 @@ func (e *WindowsRuntime) Activate(ctx context.Context, candidate ExecutableCandi
 		e.opts.emit(PhysicalLog{Backend: string(backendcap.Zapret2Windows), StrategyID: candidate.Strategy.ID, Edge: candidate.TargetEdge.String(), Phase: "CAPTURE_READY", PID: active.pid})
 		return nil
 	case <-active.done:
-		_ = e.Deactivate(context.Background())
-		return fmt.Errorf("winws2 exited before CAPTURE_READY")
+		return e.postStartFailure(active, fmt.Errorf("winws2 exited before CAPTURE_READY"))
 	case <-ctx.Done():
-		_ = e.Deactivate(context.WithoutCancel(ctx))
-		return ctx.Err()
+		return e.postStartFailure(active, ctx.Err())
 	case <-time.After(10 * time.Second):
-		_ = e.Deactivate(context.Background())
-		return fmt.Errorf("timed out waiting for CAPTURE_READY")
+		return e.postStartFailure(active, fmt.Errorf("timed out waiting for CAPTURE_READY"))
 	}
 }
 
-func (e *WindowsRuntime) postStartFailure(ctx context.Context, _ *windowsCandidate, cause error) error {
-	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), e.cleanupTimeout())
-	defer cancel()
-	if err := e.Deactivate(cleanupCtx); err != nil {
-		return fmt.Errorf("%w; retain owned startup PID after rollback failure: %v", cause, err)
+func (e *WindowsRuntime) postStartFailure(active *windowsCandidate, cause error) error {
+	if err := e.deactivate(active); err != nil {
+		return fmt.Errorf("%w; retain owned startup PID after rollback failure: %w", cause, err)
 	}
 	return cause
 }
@@ -257,44 +251,51 @@ func (e *WindowsRuntime) VerifyActive(_ context.Context, _ ExecutableCandidate) 
 	}
 }
 
-func (e *WindowsRuntime) Deactivate(_ context.Context) error {
-	e.mu.Lock()
-	active := e.active
-	if active == nil {
-		e.mu.Unlock()
-		return nil
-	}
-	active.cleaning = true
-	closeJob := !active.jobClosed
-	e.mu.Unlock()
-
+// Both graph and single-candidate teardown retain the original process and
+// job handles. Never issue taskkill against a possibly recycled numeric PID.
+func (active *windowsCandidate) stop(timeout time.Duration, processAlive func(int) (bool, error)) error {
+	active.cleanupMu.Lock()
+	defer active.cleanupMu.Unlock()
 	active.cancel()
-	if closeJob {
+	if !active.jobClosed {
 		if err := windows.CloseHandle(active.job); err != nil {
 			return fmt.Errorf("close owned winws2 crash-guard job: %w", err)
 		}
-		e.mu.Lock()
-		if e.active == active {
-			active.jobClosed = true
-		}
-		e.mu.Unlock()
+		active.jobClosed = true
 	}
 	select {
 	case <-active.done:
-	case <-time.After(e.cleanupTimeout()):
+	case <-time.After(timeout):
 		return fmt.Errorf("owned winws2 PID %d did not exit after crash-guard teardown", active.pid)
 	}
-	alive, err := e.processAlive(active.pid)
+	alive, err := processAlive(active.pid)
 	if err != nil {
 		return fmt.Errorf("audit owned winws2 PID %d after teardown: %w", active.pid, err)
 	}
 	if alive {
 		return fmt.Errorf("owned winws2 PID %d remains alive after teardown", active.pid)
 	}
-	if active.driverOwned {
-		if err := windowsStopWinDivert(e.cleanupTimeout()); err != nil {
-			return fmt.Errorf("stop owned WinDivert driver after owned PID %d exit: %w", active.pid, err)
+	if active.cleanupDriver != nil {
+		if err := active.cleanupDriver(); err != nil {
+			return fmt.Errorf("WinDivert cleanup after owned PID %d exit: %w", active.pid, err)
 		}
+	}
+	return nil
+}
+
+func (e *WindowsRuntime) Deactivate(_ context.Context) error {
+	e.mu.Lock()
+	active := e.active
+	e.mu.Unlock()
+	return e.deactivate(active)
+}
+
+func (e *WindowsRuntime) deactivate(active *windowsCandidate) error {
+	if active == nil {
+		return nil
+	}
+	if err := active.stop(e.cleanupTimeout(), e.processAlive); err != nil {
+		return err
 	}
 	e.mu.Lock()
 	if e.active == active {
@@ -439,60 +440,11 @@ func windowsProcessAlive(pid int) (bool, error) {
 	return exitCode == windowsStillActive, nil
 }
 
-func windowsWinDivertServiceMissing(output string) bool {
-	text := strings.ToUpper(output)
-	return strings.Contains(text, "FAILED 1060") || strings.Contains(text, "DOES NOT EXIST") || strings.Contains(text, "1060")
-}
-
 const windowsCreateNoWindow = 0x08000000
 
 func windowsHiddenSysProcAttr() *syscall.SysProcAttr {
 	return &syscall.SysProcAttr{
 		HideWindow:    true,
 		CreationFlags: windowsCreateNoWindow,
-	}
-}
-
-func windowsWinDivertRunning() (bool, error) {
-	cmd := exec.Command("sc.exe", "query", "WinDivert")
-	cmd.SysProcAttr = windowsHiddenSysProcAttr()
-	output, err := cmd.CombinedOutput()
-	text := strings.ToUpper(string(output))
-	if windowsWinDivertServiceMissing(string(output)) {
-		return false, nil
-	}
-	if err != nil {
-		return false, fmt.Errorf("query WinDivert service: %w: %s", err, strings.TrimSpace(string(output)))
-	}
-	return strings.Contains(text, "RUNNING"), nil
-}
-
-func windowsStopWinDivert(timeout time.Duration) error {
-	cmd := exec.Command("sc.exe", "stop", "WinDivert")
-	cmd.SysProcAttr = windowsHiddenSysProcAttr()
-	output, err := cmd.CombinedOutput()
-	if err != nil {
-		running, stateErr := windowsWinDivertRunning()
-		if stateErr != nil {
-			return stateErr
-		}
-		if running {
-			return fmt.Errorf("stop WinDivert service: %w: %s", err, strings.TrimSpace(string(output)))
-		}
-		return nil
-	}
-	deadline := time.Now().Add(timeout)
-	for {
-		running, stateErr := windowsWinDivertRunning()
-		if stateErr != nil {
-			return stateErr
-		}
-		if !running {
-			return nil
-		}
-		if time.Now().After(deadline) {
-			return fmt.Errorf("WinDivert service remains active after stop request")
-		}
-		time.Sleep(100 * time.Millisecond)
 	}
 }

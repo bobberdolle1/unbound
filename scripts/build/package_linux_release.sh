@@ -63,7 +63,7 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -buildvcs=false \
 chmod 0755 "$STAGE/unbound"
 
 cp "$ROOT/README.md" "$ROOT/CHANGELOG.md" "$ROOT/LICENSE" "$STAGE/"
-cp "$ROOT/engine/third_party/ZAPRET2_LICENSE.txt" "$ROOT/engine/third_party/ZAPRET_LICENSE.txt" "$STAGE/"
+cp "$ROOT/engine/third_party/ZAPRET2_LICENSE.txt" "$ROOT/engine/third_party/ZAPRET_LICENSE.txt" "$ROOT/engine/third_party/GOLUA_LICENSE.txt" "$STAGE/"
 cp "$ROOT/engine/ENGINE_PROVENANCE.json" "$ROOT/engine/ENGINE_ASSETS.sha256" "$STAGE/"
 cp -a "$ROOT/engine/core_bin/." "$STAGE/runtime/core_bin/"
 # Generic payloads are shared with Linux strategies; platform drivers are not.
@@ -87,5 +87,5 @@ rm -f "$ARCHIVE"
     cd "$WORK"
     tar --sort=name --format=posix --mtime="@$SOURCE_EPOCH" --owner=0 --group=0 --numeric-owner -cf - "$NAME" | gzip -n > "$ARCHIVE"
 )
-"$ROOT/scripts/release/verify_linux_package.sh" "$ARCHIVE" "$VERSION" "$ACTUAL_COMMIT" "$BUILD_CHANNEL" "$BUILD_DIRTY" "$SMOKE"
+bash "$ROOT/scripts/release/verify_linux_package.sh" "$ARCHIVE" "$VERSION" "$ACTUAL_COMMIT" "$BUILD_CHANNEL" "$BUILD_DIRTY" "$SMOKE"
 printf '%s\n' "$ARCHIVE"

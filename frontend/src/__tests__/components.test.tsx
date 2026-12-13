@@ -2,7 +2,8 @@ import { describe, it, expect, vi } from 'vitest';
 import { render, screen, fireEvent } from '@testing-library/react';
 import { UICheckbox } from '../components/UICheckbox';
 import { UISelect } from '../components/UISelect';
-import { PingChart } from '../components/PingChart';
+import { ServiceHealthIndicator } from '../components/ServiceHealthIndicator';
+import type { ServiceHealth } from '../hooks/useServiceHealth';
 
 describe('Frontend UI Components', () => {
   describe('UICheckbox', () => {
@@ -70,19 +71,75 @@ describe('Frontend UI Components', () => {
     });
   });
 
-  describe('PingChart', () => {
-    it('should not render anything when history is empty', () => {
-      const { container } = render(<PingChart history={[]} />);
-      expect(container.firstChild).toBeNull();
+  describe('ServiceHealthIndicator', () => {
+    const empty: ServiceHealth = {
+      status: 'pending', checkedAt: 0, services: {}, serviceStatus: {}, uncertain: false,
+    };
+
+    it.each([
+      ['stopped', 'Остановлены'],
+      ['pending', 'Ожидание результата'],
+      ['paused', 'Пауза'],
+      ['error', 'Ошибка проверки'],
+      ['failed', 'Нет данных'],
+    ] as const)('distinguishes %s from measured failures', (status, label) => {
+      render(<ServiceHealthIndicator serviceHealth={{ ...empty, status }} onOpenDiagnostics={vi.fn()} />);
+      expect(screen.getByRole('status').textContent).toBe(label);
+      expect(screen.queryByText(/мс|Последняя проверка/)).toBeNull();
     });
 
-    it('should render SVG ping chart and latency statistics', () => {
-      const history = [12, 15, 20, 18, 14];
-      render(<PingChart history={history} />);
+    it('counts successful TLS probes, flags uncertainty and shows latency only for successes', () => {
+      const health: ServiceHealth = {
+        status: 'partial',
+        checkedAt: 1700000000000,
+        services: { YouTube: 0, Discord: 24 },
+        serviceStatus: { YouTube: 'ok', Discord: 'ok', Instagram: 'DNS_FAILURE' },
+        uncertain: true,
+      };
+      render(<ServiceHealthIndicator serviceHealth={health} onOpenDiagnostics={vi.fn()} />);
 
-      expect(screen.getByText(/14 мс/i)).toBeDefined();
-      expect(screen.getByText(/ср: 16 мс/i)).toBeDefined();
-      expect(screen.getByText(/мин: 12 \/ макс: 20/i)).toBeDefined();
+      const summary = screen.getByRole('status').textContent;
+      expect(summary).toContain('Пройдены частично');
+      expect(summary).toContain('2/3');
+      expect(summary).toContain('Возможно влияние других программ');
+      expect(summary).not.toContain('мс');
+
+      fireEvent.click(screen.getByText('Проверки TLS'));
+      expect(screen.getByText('YouTube').parentElement?.textContent).toContain('<1 мс');
+      expect(screen.getByText('Discord').parentElement?.textContent).toContain('24 мс');
+      const failed = screen.getByText('Instagram').parentElement?.textContent;
+      expect(failed).toContain('Ошибка DNS');
+      expect(failed).not.toContain('мс');
+      expect(screen.getByText(/Последняя проверка: .*2023.*\d{2}:\d{2}:\d{2}/)).toBeDefined();
+      expect(screen.getByText(/текущему маршруту.*VPN/).textContent).toContain('Видео и голосовая связь не проверяются');
+    });
+
+    it('marks previous successes stale and replaces them with measured failures', () => {
+      const health: ServiceHealth = {
+        ...empty, status: 'ok', checkedAt: 1700000000000,
+        services: { Discord: 35 }, serviceStatus: { Discord: 'ok' },
+      };
+      const onOpenDiagnostics = vi.fn();
+      const { rerender } = render(
+        <ServiceHealthIndicator serviceHealth={health} onOpenDiagnostics={onOpenDiagnostics} />
+      );
+      expect(screen.getByRole('status').textContent).toMatch(/Все пройдены.*1\/1/);
+
+      rerender(
+        <ServiceHealthIndicator serviceHealth={{ ...health, status: 'stale' }} onOpenDiagnostics={onOpenDiagnostics} />
+      );
+      expect(screen.getByRole('status').textContent).toMatch(/Данные устарели.*1\/1/);
+      expect(screen.queryByText(/Все пройдены/)).toBeNull();
+
+      rerender(
+        <ServiceHealthIndicator
+          serviceHealth={{ ...empty, status: 'failed', checkedAt: 1700000010000, serviceStatus: { Discord: 'TLS_FAILURE' } }}
+          onOpenDiagnostics={onOpenDiagnostics}
+        />
+      );
+      expect(screen.getByRole('status').textContent).toMatch(/Все проверки неудачны.*0\/1/);
+      expect(screen.getByText('Ошибка TLS')).toBeDefined();
+      expect(screen.queryByText(/мс/)).toBeNull();
     });
   });
 });

@@ -13,6 +13,7 @@ interface AutoTuneVNextModalProps {
   isOpen: boolean;
   onClose: () => void;
   onRunningChange: (running: boolean) => void;
+  onLegacyAutoTune?: () => void;
   platform?: string;
 }
 
@@ -26,7 +27,7 @@ const strategyLabels: Record<string, string> = {
 };
 
 const resultMessages: Record<string, string> = {
-  COMPLETED_NO_ACTION_NEEDED: 'Прямое соединение работает. Изменения не требуются.',
+  COMPLETED_NO_ACTION_NEEDED: 'Цель доступна без движка UNBOUND на текущем маршруте. Изменения не требуются.',
   COMPLETED_NO_ELIGIBLE_CANDIDATES: 'Для обнаруженного типа сбоя нет подходящей стратегии.',
   COMPLETED_NO_VERIFIED_CANDIDATE: 'Проверенные стратегии не восстановили соединение.',
   COMPLETED_SELECTED: 'Проверенная стратегия найдена.',
@@ -39,7 +40,7 @@ const resultMessages: Record<string, string> = {
 
 const stageLabels: Record<string, string> = {
   preflight: 'Предпроверка среды',
-  baseline: 'Базовое измерение прямого доступа',
+  baseline: 'Проверка без движка UNBOUND',
   diagnosis: 'Классификация сетевого сбоя',
   planning: 'Отбор и проверка стратегий',
   applying: 'Применение и контроль состояния',
@@ -47,7 +48,7 @@ const stageLabels: Record<string, string> = {
 };
 
 const diagnosisExplanations: Record<string, string> = {
-  NO_ANOMALY: 'Аномалий не выявлено — прямое соединение работает штатно',
+  NO_ANOMALY: 'Проверка цели не выявила аномалий на текущем маршруте',
   DNS_PATH_ANOMALY: 'Аномалия DNS-разрешения на маршруте к целевому узлу',
   TCP_PATH_FAILURE: 'Сбой установки TCP-соединения на маршруте',
   TLS_HANDSHAKE_PATH_FAILURE: 'Сбой TLS-рукопожатия (фильтрация ClientHello / SNI)',
@@ -99,7 +100,7 @@ const limitationExplanations: Record<string, string> = {
 
 const lifecycleErrorExplanations: Record<string, string> = {
   SNAPSHOT_FAILED: 'Не удалось сохранить снимок исходного состояния движка.',
-  ESTABLISH_DIRECT_FAILED: 'Не удалось перевести систему в режим прямого соединения перед проверкой.',
+  ESTABLISH_DIRECT_FAILED: 'Не удалось подготовить проверку без движка UNBOUND.',
   ACTIVATION_FAILED: 'Ошибка запуска проверяемой стратегии.',
   ACTIVE_VERIFICATION_FAILED: 'Процесс стратегии завершился преждевременно при проверке.',
   DEACTIVATE_FAILED: 'Ошибка остановки временного процесса проверки.',
@@ -135,6 +136,7 @@ export const AutoTuneVNextModal: React.FC<AutoTuneVNextModalProps> = ({
   isOpen,
   onClose,
   onRunningChange,
+  onLegacyAutoTune,
   platform = '',
 }) => {
   const [mode, setMode] = useState<'single' | 'service_graph'>('single');
@@ -241,7 +243,7 @@ export const AutoTuneVNextModal: React.FC<AutoTuneVNextModalProps> = ({
     !managed?.active;
   const canStartGraph =
     !running && servicePresets.length > 0 && Boolean(selectedServicePresetID) && !managed?.active;
-  const restoreFailure = result?.status === 'STATE_RESTORE_FAILED' || managed?.state === 'STATE_RESTORE_FAILED';
+  const restoreFailure = result?.status === 'STATE_RESTORE_FAILED' || serviceGraphResult?.status === 'STATE_RESTORE_FAILED' || managed?.state === 'STATE_RESTORE_FAILED';
   const canRevert = Boolean(managed?.active || restoreFailure);
 
   const selectedServicePreset = servicePresets.find((p) => p.id === selectedServicePresetID) || servicePresets[0];
@@ -284,8 +286,8 @@ export const AutoTuneVNextModal: React.FC<AutoTuneVNextModalProps> = ({
     }
   };
 
-  const startServiceGraph = async () => {
-    if (!canStartGraph) return;
+  const startServiceGraph = async (applyStrategyID = '') => {
+    if (!canStartGraph || restoreFailure) return;
     setResult(null);
     setServiceGraphResult(null);
     setProgress({ stage: 'preflight', message: 'Подготовка пакетной проверки доменов...', percent: 10 });
@@ -293,7 +295,7 @@ export const AutoTuneVNextModal: React.FC<AutoTuneVNextModalProps> = ({
     setCancelling(false);
     onRunningChange(true);
     try {
-      const graphRes = await backendService.autoTuneVNextServiceGraph(selectedServicePresetID);
+      const graphRes = await backendService.autoTuneVNextServiceGraph(selectedServicePresetID, applyStrategyID);
       if (isAliveRef.current) {
         setServiceGraphResult(graphRes);
       }
@@ -425,7 +427,9 @@ export const AutoTuneVNextModal: React.FC<AutoTuneVNextModalProps> = ({
           <div>
             <h2 className="text-base font-semibold">Автоподбор стратегии</h2>
             <p className="mt-1 text-xs text-[var(--ui-text-muted)]">
-              Проверка сначала восстанавливает исходное состояние. Применение повторно проверяет стратегию на текущем соединении.
+              {isMac
+                ? 'Подбор сравнит готовые профили на текущем маршруте.'
+                : 'После проверки исходное состояние восстанавливается. Применение требует повторной проверки.'}
             </p>
           </div>
           <button onClick={onClose} disabled={running} className="btn-ui-secondary text-xs">
@@ -437,10 +441,10 @@ export const AutoTuneVNextModal: React.FC<AutoTuneVNextModalProps> = ({
         {isMac && (
           <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 p-3.5 text-xs space-y-1.5">
             <div className="font-semibold text-amber-400">
-              Особенность macOS: режим проксирования tpws (SOCKS5 / PF)
+              Особенность macOS: режим проксирования tpws (SOCKS5)
             </div>
             <p className="text-[var(--ui-text-muted)] leading-relaxed">
-              На macOS движок работает через локальный прокси <code className="font-mono">tpws</code>, где низкоуровневая пакетная модификация L3/L4 (<code className="font-mono">winws2</code> / <code className="font-mono">nfqws2</code>) недоступна. Для подбора рабочего профиля на macOS рекомендуется использовать <strong>Strategy Lab</strong> (вкладка «Профили &amp; LUA») или кнопку <strong>Legacy AutoTune</strong> на главном экране.
+              На macOS доступны готовые профили tpws. Проверка отдельных узлов через vNext не поддерживается.
             </p>
           </div>
         )}
@@ -463,7 +467,7 @@ export const AutoTuneVNextModal: React.FC<AutoTuneVNextModalProps> = ({
             <div className="text-xs">Стратегия: {strategyLabel(managed.strategy_id)}</div>
             <div className="text-xs text-[var(--ui-text-muted)]">Цель: {redactTarget(managed.target)}</div>
             <button onClick={revert} disabled={running} className="btn-ui-secondary w-full justify-center">
-              Отключить / Вернуть прямое подключение
+              Отключить и восстановить исходное состояние
             </button>
           </div>
         )}
@@ -478,7 +482,7 @@ export const AutoTuneVNextModal: React.FC<AutoTuneVNextModalProps> = ({
         )}
 
         {/* Mode Switch & Target Selection */}
-        {config && !running && !result && !serviceGraphResult && !managed?.active && !restoreFailure && (
+        {!isMac && config && !running && !result && !serviceGraphResult && !managed?.active && !restoreFailure && (
           <div className="space-y-4">
             <div className="flex items-center gap-2 bg-[var(--ui-surface-elevated)] p-1 rounded-xl border border-[var(--ui-border)]">
               <button
@@ -594,7 +598,7 @@ export const AutoTuneVNextModal: React.FC<AutoTuneVNextModalProps> = ({
 
                 <button
                   type="button"
-                  onClick={startServiceGraph}
+                  onClick={() => startServiceGraph()}
                   disabled={!canStartGraph}
                   className="btn-ui-primary w-full justify-center"
                 >
@@ -602,6 +606,24 @@ export const AutoTuneVNextModal: React.FC<AutoTuneVNextModalProps> = ({
                 </button>
               </div>
             )}
+          </div>
+        )}
+
+        {onLegacyAutoTune && !running && !result && !serviceGraphResult && !managed?.active && !restoreFailure && (
+          <div className="space-y-2 border-t border-[var(--ui-border)] pt-3">
+            <button
+              type="button"
+              className={cn(isMac ? 'btn-ui-primary' : 'btn-ui-secondary', 'w-full justify-center text-xs')}
+              onClick={() => {
+                onClose();
+                onLegacyAutoTune();
+              }}
+            >
+              Подобрать готовый профиль
+            </button>
+            <p className="text-xs text-[var(--ui-text-muted)]">
+              Если текущий профиль проходит все TLS-проверки, он останется включённым. Иначе движок временно отключится. Новый профиль запускается только при улучшении без потерь.
+            </p>
           </div>
         )}
 
@@ -768,6 +790,9 @@ export const AutoTuneVNextModal: React.FC<AutoTuneVNextModalProps> = ({
                 </span>
               </div>
               <div className="text-[var(--ui-text-muted)]">{serviceGraphResult.summary}</div>
+              <p className="text-[var(--ui-text-muted)]">
+                Проверяются только указанные узлы. Воспроизведение видео и голосовая связь не проверяются.
+              </p>
 
               {serviceGraphResult.hosts && serviceGraphResult.hosts.length > 0 && (
                 <div className="pt-1 space-y-1">
@@ -803,6 +828,16 @@ export const AutoTuneVNextModal: React.FC<AutoTuneVNextModalProps> = ({
               )}
             </div>
 
+            {!serviceGraphResult.applied && serviceGraphResult.status === 'SERVICE_GRAPH_VERIFIED_FIXED' && serviceGraphResult.strategy_id && (
+              <button
+                type="button"
+                onClick={() => startServiceGraph(serviceGraphResult.strategy_id)}
+                disabled={!canStartGraph || restoreFailure}
+                className="btn-ui-primary w-full justify-center"
+              >
+                Перепроверить и применить стратегию
+              </button>
+            )}
             {serviceGraphResult.applied && (
               <button
                 type="button"

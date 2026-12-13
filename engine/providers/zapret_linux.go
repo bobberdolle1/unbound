@@ -5,6 +5,7 @@ package providers
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os/exec"
@@ -162,7 +163,7 @@ type ZapretLinuxProvider struct {
 	luaDir               string
 	expectedEngineSHA256 string
 	currentProfile       string
-	firewall             linuxFirewall
+	stopped              chan error
 
 	customProfiles map[string][]string
 	customOrder    []string
@@ -287,6 +288,12 @@ func (e *ZapretLinuxProvider) Start(ctx context.Context, profileName string) err
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
+	// Stop releases mu while waiting for reap. Don't start a second ruleset
+	// or replace the process until the previous cleanup has completed.
+	if e.cmd != nil {
+		return fmt.Errorf("предыдущий процесс nfqws2 ещё не завершён")
+	}
+
 	profile, err := e.resolveProfile(profileName)
 	if err != nil {
 		e.setStatusLocked(StatusError)
@@ -313,8 +320,6 @@ func (e *ZapretLinuxProvider) Start(ctx context.Context, profileName string) err
 		e.setStatusLocked(StatusError)
 		return fmt.Errorf("не удалось применить правила %s: %w", firewall.Name(), err)
 	}
-	e.firewall = firewall
-
 	args := e.commandArgs(profile)
 
 	e.addLogLocked(fmt.Sprintf("[%s] Запускаем nfqws2, профиль: %s", e.Name(), profileName))
@@ -328,30 +333,24 @@ func (e *ZapretLinuxProvider) Start(ctx context.Context, profileName string) err
 	// whole session.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
+	rollback := func(err error) error {
 		cancel()
-		firewall.Flush()
-		e.firewall = nil
+		err = errors.Join(err, firewall.Flush())
+		e.addLogLocked("Ошибка запуска: " + err.Error())
 		e.setStatusLocked(StatusError)
 		return err
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return rollback(err)
 	}
 	stderr, err := cmd.StderrPipe()
 	if err != nil {
-		cancel()
-		firewall.Flush()
-		e.firewall = nil
-		e.setStatusLocked(StatusError)
-		return err
+		return rollback(err)
 	}
 
 	if err := cmd.Start(); err != nil {
-		cancel()
-		firewall.Flush()
-		e.firewall = nil
-		e.addLogLocked("Ошибка запуска: " + err.Error())
-		e.setStatusLocked(StatusError)
-		return fmt.Errorf("не удалось запустить %s: %w", e.binPath, err)
+		return rollback(fmt.Errorf("не удалось запустить %s: %w", e.binPath, err))
 	}
 
 	e.cmd = cmd
@@ -365,7 +364,8 @@ func (e *ZapretLinuxProvider) Start(ctx context.Context, profileName string) err
 	go e.pipeToLogs(stdout, "")
 	go e.pipeToLogs(stderr, "[stderr] ")
 
-	go e.reap(cmd, profileName)
+	e.stopped = make(chan error, 1)
+	go e.reap(cmd, profileName, firewall, e.stopped)
 
 	return nil
 }
@@ -381,25 +381,20 @@ func (e *ZapretLinuxProvider) pipeToLogs(r io.ReadCloser, prefix string) {
 // reap waits for the engine to exit and tears down the firewall rules it
 // installed, so a crash cannot leave the user's netfilter tables full of
 // queue rules pointing at a process that no longer exists.
-func (e *ZapretLinuxProvider) reap(cmd *exec.Cmd, profileName string) {
+func (e *ZapretLinuxProvider) reap(cmd *exec.Cmd, profileName string, firewall *linuxFirewall, stopped chan error) {
+	defer close(stopped)
 	err := cmd.Wait()
 
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
-	// A newer Start() already replaced this process; leave its state alone.
-	if e.cmd != cmd {
-		return
+	e.addLogLocked("Убираем правила firewall...")
+	if ferr := firewall.Flush(); ferr != nil {
+		e.addLogLocked("Не удалось убрать правила: " + ferr.Error())
+		stopped <- ferr
 	}
 
-	if e.firewall != nil {
-		e.addLogLocked("Убираем правила firewall...")
-		if ferr := e.firewall.Flush(); ferr != nil {
-			e.addLogLocked("Не удалось убрать правила: " + ferr.Error())
-		}
-		e.firewall = nil
-	}
-
+	e.stopped = nil
 	e.cmd = nil
 	e.cancel = nil
 	e.currentProfile = ""
@@ -421,18 +416,14 @@ func (e *ZapretLinuxProvider) Stop() error {
 	e.mu.Lock()
 
 	if e.cmd == nil || e.cmd.Process == nil {
-		// Still drop any rules left behind by a previous crash.
-		if e.firewall != nil {
-			_ = e.firewall.Flush()
-			e.firewall = nil
-		}
 		e.setStatusLocked(StatusStopped)
 		e.mu.Unlock()
 		return nil
 	}
 
 	cmd := e.cmd
-	cancel := e.cancel
+	stopped := e.stopped
+	defer e.cancel()
 	pid := cmd.Process.Pid
 	e.addLogLocked("Останавливаем nfqws...")
 	e.setStatusLocked(StatusStopped)
@@ -446,36 +437,28 @@ func (e *ZapretLinuxProvider) Stop() error {
 		_ = cmd.Process.Signal(syscall.SIGTERM)
 	}
 
-	done := make(chan struct{})
-	go func() {
-		for i := 0; i < 50; i++ {
-			if e.GetStatus() != StatusRunning && e.processExited(cmd) {
-				break
+	// A process exit is not a completed stop until reap has also finished
+	// removing the rules and restoring any accounting change.
+	select {
+	case err := <-stopped:
+		return err
+	case <-time.After(5 * time.Second):
+		e.mu.Lock()
+		if e.cmd == cmd {
+			e.addLogLocked("nfqws не завершился за 5 секунд, отправляем SIGKILL")
+			if err := syscall.Kill(-pid, syscall.SIGKILL); err != nil {
+				_ = cmd.Process.Kill()
 			}
-			time.Sleep(100 * time.Millisecond)
 		}
-		close(done)
-	}()
+		e.mu.Unlock()
+	}
 
 	select {
-	case <-done:
+	case err := <-stopped:
+		return err
 	case <-time.After(5 * time.Second):
-		e.addLog("nfqws не завершился за 5 секунд, отправляем SIGKILL")
-		if err := syscall.Kill(-pid, syscall.SIGKILL); err != nil {
-			_ = cmd.Process.Kill()
-		}
+		return fmt.Errorf("не удалось подтвердить остановку nfqws2 и очистку firewall")
 	}
-
-	if cancel != nil {
-		cancel()
-	}
-	return nil
-}
-
-func (e *ZapretLinuxProvider) processExited(cmd *exec.Cmd) bool {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	return e.cmd != cmd
 }
 
 func (e *ZapretLinuxProvider) currentProfileName() string {

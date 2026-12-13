@@ -16,6 +16,7 @@ package autotunevnext
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os/exec"
 	"path/filepath"
@@ -27,6 +28,7 @@ import (
 	"golang.org/x/sys/windows"
 	"unbound/engine"
 	"unbound/engine/backendcap"
+	"unbound/engine/providers"
 )
 
 // WindowsGraphExecutor is the managed, committed graph runtime. Unlike a bounded
@@ -40,19 +42,12 @@ type WindowsGraphExecutor struct {
 	// lose every snapshot between Snapshot and EstablishDirect.
 	runtime *WindowsRuntime
 
-	mu        sync.Mutex
-	active    *windowsGraphProcess
-	ownedPIDs map[int]struct{}
+	mu     sync.Mutex
+	active *windowsGraphProcess
 }
 
 type windowsGraphProcess struct {
-	cmd         *exec.Cmd
-	done        chan struct{}
-	ready       chan struct{}
-	cancel      context.CancelFunc
-	job         windows.Handle
-	driverOwned bool
-	pid         int
+	windowsCandidate
 	// readyLatched records that the capture reached readiness. The ready
 	// channel is a one-shot edge used by ActivateGraph; a latched fact is what
 	// repeated verification must observe, otherwise every second verification
@@ -72,7 +67,7 @@ func NewWindowsGraphExecutor(options RuntimeOptions) (*WindowsGraphExecutor, err
 	if err != nil {
 		return nil, fmt.Errorf("windows graph runtime: %w", err)
 	}
-	return &WindowsGraphExecutor{opts: options, runtime: runtime, ownedPIDs: make(map[int]struct{})}, nil
+	return &WindowsGraphExecutor{opts: options, runtime: runtime}, nil
 }
 
 func (e *WindowsGraphExecutor) Snapshot(ctx context.Context) (StateSnapshot, error) {
@@ -125,14 +120,6 @@ func (e *WindowsGraphExecutor) ActivateGraph(ctx context.Context, activation Ser
 	args = append(args, exact.EngineArgv...)
 	args = append(args, plan.SectionArgv...)
 
-	driverActive, err := windowsWinDivertRunning()
-	if err != nil {
-		return fmt.Errorf("inspect WinDivert ownership before graph activation: %w", err)
-	}
-	if driverActive {
-		return fmt.Errorf("WinDivert is already active; refusing to claim shared capture state")
-	}
-
 	e.mu.Lock()
 	if e.active != nil {
 		e.mu.Unlock()
@@ -166,7 +153,10 @@ func (e *WindowsGraphExecutor) ActivateGraph(ctx context.Context, activation Ser
 		e.mu.Unlock()
 		return err
 	}
-	if err := cmd.Start(); err != nil {
+	cleanupDriver, err := providers.StartWinDivert(cmd, e.runtime.cleanupTimeout())
+	if err != nil {
+		_ = stdout.Close()
+		_ = stderr.Close()
 		_ = windows.CloseHandle(job)
 		cancel()
 		e.mu.Unlock()
@@ -177,20 +167,21 @@ func (e *WindowsGraphExecutor) ActivateGraph(ctx context.Context, activation Ser
 		hostSet[nodeID] = nodeID
 	}
 	proc := &windowsGraphProcess{
-		cmd: cmd, done: make(chan struct{}), ready: make(chan struct{}, 1),
-		cancel: cancel, job: job, driverOwned: true, pid: cmd.Process.Pid,
+		windowsCandidate: windowsCandidate{
+			cmd: cmd, done: make(chan struct{}), ready: make(chan struct{}, 1),
+			cancel: cancel, job: job, cleanupDriver: cleanupDriver, pid: cmd.Process.Pid,
+		},
 		plan: plan, hostSet: hostSet,
 	}
 	e.active = proc
-	e.ownedPIDs[proc.pid] = struct{}{}
+	attachErr := e.runtime.attachProcess(job, proc.pid)
 	e.mu.Unlock()
 
 	go windowsReadReady(stdout, proc.ready)
 	go windowsReadReady(stderr, proc.ready)
 	go func() { _ = cmd.Wait(); close(proc.done) }()
-	if err := attachWindowsProcess(job, proc.pid); err != nil {
-		_ = e.Deactivate(context.WithoutCancel(ctx))
-		return fmt.Errorf("attach owned winws2 graph to crash guard job: %w", err)
+	if attachErr != nil {
+		return errors.Join(fmt.Errorf("attach owned winws2 graph to crash guard job: %w", attachErr), e.deactivate(proc))
 	}
 	e.opts.emit(PhysicalLog{Backend: string(backendcap.Zapret2Windows), Phase: "GRAPH_STARTING", PID: proc.pid})
 	select {
@@ -199,14 +190,11 @@ func (e *WindowsGraphExecutor) ActivateGraph(ctx context.Context, activation Ser
 		e.opts.emit(PhysicalLog{Backend: string(backendcap.Zapret2Windows), Phase: "GRAPH_CAPTURE_READY", PID: proc.pid})
 		return nil
 	case <-proc.done:
-		_ = e.Deactivate(context.Background())
-		return fmt.Errorf("graph winws2 exited before CAPTURE_READY")
+		return errors.Join(fmt.Errorf("graph winws2 exited before CAPTURE_READY"), e.deactivate(proc))
 	case <-ctx.Done():
-		_ = e.Deactivate(context.WithoutCancel(ctx))
-		return ctx.Err()
+		return errors.Join(ctx.Err(), e.deactivate(proc))
 	case <-time.After(10 * time.Second):
-		_ = e.Deactivate(context.Background())
-		return fmt.Errorf("timed out waiting for graph CAPTURE_READY")
+		return errors.Join(fmt.Errorf("timed out waiting for graph CAPTURE_READY"), e.deactivate(proc))
 	}
 }
 
@@ -253,60 +241,32 @@ func (e *WindowsGraphExecutor) CommitGraph(activation ServiceGraphActivation) er
 	if e.active == nil {
 		return fmt.Errorf("no owned graph activation to commit")
 	}
-	// Detach the bounded execution context from the now-committed process.
-	e.active.cancel = func() {}
+	// ActivateGraph detached the caller's context at launch. Keep the owned
+	// cancellation handle intact for explicit Revert and shutdown.
 	return nil
 }
 
 // Deactivate stops the owned graph process. It only ever touches PIDs this
 // executor started; unknown processes are never killed.
-func (e *WindowsGraphExecutor) Deactivate(ctx context.Context) error {
+func (e *WindowsGraphExecutor) Deactivate(_ context.Context) error {
 	e.mu.Lock()
 	proc := e.active
-	e.active = nil
 	e.mu.Unlock()
+	return e.deactivate(proc)
+}
+
+func (e *WindowsGraphExecutor) deactivate(proc *windowsGraphProcess) error {
 	if proc == nil {
 		return nil
 	}
-	if proc.cancel != nil {
-		proc.cancel()
+	if err := proc.stop(e.runtime.cleanupTimeout(), e.runtime.processAlive); err != nil {
+		return fmt.Errorf("stop graph: %w", err)
 	}
-	// A committed process has a no-op cancel, so waiting first would always burn
-	// the full timeout before anything could end the process. Stop the owned
-	// process FIRST, then wait for it, keeping the bound as an escalation path.
-	if proc.pid != 0 {
-		e.mu.Lock()
-		_, owned := e.ownedPIDs[proc.pid]
-		e.mu.Unlock()
-		if owned {
-			killCmd := exec.Command("taskkill", "/F", "/PID", fmt.Sprint(proc.pid))
-			killCmd.SysProcAttr = windowsHiddenSysProcAttr()
-			_ = killCmd.Run()
-		}
+	e.mu.Lock()
+	if e.active == proc {
+		e.active = nil
 	}
-	select {
-	case <-proc.done:
-	case <-time.After(10 * time.Second):
-	}
-	// Retire the ownership record once the process is factually gone, so "owned"
-	// keeps meaning "currently owned" and the set cannot grow without bound.
-	if proc.pid != 0 {
-		e.mu.Lock()
-		delete(e.ownedPIDs, proc.pid)
-		e.mu.Unlock()
-	}
-	// The job handle must be released regardless of the WinDivert result, or a
-	// failed stop leaks one kernel handle per occurrence and disarms the crash
-	// guard for that job.
-	if proc.job != 0 {
-		_ = windows.CloseHandle(proc.job)
-		proc.job = 0
-	}
-	if proc.driverOwned {
-		if err := windowsStopWinDivert(5 * time.Second); err != nil {
-			return fmt.Errorf("stop owned graph WinDivert: %w", err)
-		}
-	}
+	e.mu.Unlock()
 	return nil
 }
 
@@ -318,5 +278,11 @@ func (e *WindowsGraphExecutor) Restore(ctx context.Context, snapshot StateSnapsh
 }
 
 func (e *WindowsGraphExecutor) VerifyRestored(ctx context.Context, snapshot StateSnapshot) error {
+	e.mu.Lock()
+	active := e.active != nil
+	e.mu.Unlock()
+	if active {
+		return fmt.Errorf("owned graph cleanup remains incomplete")
+	}
 	return e.runtime.VerifyRestored(ctx, snapshot)
 }

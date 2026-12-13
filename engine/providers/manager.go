@@ -6,11 +6,14 @@ import (
 	"fmt"
 	"sync"
 	"time"
+
+	"unbound/engine/customlua"
 )
 
 type ProviderManager struct {
 	providers      map[string]BypassProvider
 	activeProvider BypassProvider
+	restartProfile string
 	startedAt      time.Time
 	mu             sync.Mutex
 }
@@ -50,11 +53,6 @@ func (m *ProviderManager) Start(ctx context.Context, engineName string, profileN
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	// Stop current if running
-	if m.activeProvider != nil && m.activeProvider.GetStatus() == StatusRunning {
-		m.activeProvider.Stop()
-	}
-
 	p, ok := m.providers[engineName]
 	if !ok {
 		availableEngines := []string{}
@@ -64,25 +62,78 @@ func (m *ProviderManager) Start(ctx context.Context, engineName string, profileN
 		return fmt.Errorf("engine not found: %s (available: %v)", engineName, availableEngines)
 	}
 
-	m.activeProvider = p
-	err := p.Start(ctx, profileName)
-	if err == nil {
-		m.startedAt = time.Now()
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-	return err
+	// An error state may still own a child. Never lose that handle on a failed switch.
+	if m.activeProvider != nil && m.activeProvider.GetStatus() != StatusStopped {
+		if profileName == customlua.Profile {
+			if _, err := customlua.LoadValidated(); err != nil {
+				return err
+			}
+		}
+		if err := m.stopLocked(); err != nil {
+			return fmt.Errorf("stop %s before switching profiles: %w", m.activeProvider.Name(), err)
+		}
+	}
+	m.activeProvider = p
+	m.restartProfile = ""
+	m.startedAt = time.Time{}
+	if err := p.Start(ctx, profileName); err != nil {
+		return err
+	}
+	m.startedAt = time.Now()
+	m.restartProfile = profileName
+	return nil
+}
+
+// RestartExited consumes one recovery attempt for a successful explicit Start.
+// A provider may be in Error while still owning a process (e.g. stop timeout).
+// Only its reaper clearing the profile makes an unexpected exit recoverable.
+func (m *ProviderManager) RestartExited(ctx context.Context) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	p, ok := m.activeProvider.(BypassProviderWithCallbacks)
+	if !ok || m.restartProfile == "" || ctx.Err() != nil {
+		return false, nil
+	}
+	status := p.GetStatus()
+	if (status != StatusStopped && status != StatusError) || p.CurrentProfile() != "" {
+		return false, nil
+	}
+	profile := m.restartProfile
+	m.restartProfile = ""
+	m.startedAt = time.Time{}
+	if err := p.Start(ctx, profile); err != nil {
+		return false, err
+	}
+	if p.GetStatus() != StatusRunning || p.CurrentProfile() != profile {
+		return false, fmt.Errorf("restart of %q did not reach running state", profile)
+	}
+	m.startedAt = time.Now()
+	return true, nil
 }
 
 func (m *ProviderManager) Stop() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	return m.stopLocked()
+}
+
+func (m *ProviderManager) stopLocked() error {
+	// A user stop revokes recovery even if the child exits after a timeout.
+	m.restartProfile = ""
 	if m.activeProvider == nil {
 		return nil
 	}
-	err := m.activeProvider.Stop()
-	if err == nil {
-		m.startedAt = time.Time{}
+	if err := m.activeProvider.Stop(); err != nil {
+		return err
 	}
-	return err
+	if state := m.activeProvider.GetStatus(); state != StatusStopped {
+		return fmt.Errorf("%s did not confirm shutdown: %s", m.activeProvider.Name(), state)
+	}
+	m.startedAt = time.Time{}
+	return nil
 }
 
 func (m *ProviderManager) GetStatus() Status {

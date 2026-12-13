@@ -82,7 +82,7 @@ export function useEngineController(initialStatus: string = 'Stopped') {
         setStatus('Running');
       } catch (err) {
         console.error('StartEngine failed:', err);
-        setStatus('Stopped');
+        setStatus(await backendService.getStatus().catch(() => 'Error'));
       }
     }
   }, [status, selectedEngine, selectedProfile]);
@@ -113,11 +113,10 @@ export function useEngineController(initialStatus: string = 'Stopped') {
 
   const cancelAutoTune = useCallback(async () => {
     try {
+      setScanProgress('Отмена и восстановление профиля...');
       await backendService.cancelAutoTune();
     } catch (err) {
       console.error('CancelAutoTune error:', err);
-    } finally {
-      setIsScanning(false);
     }
   }, []);
 
