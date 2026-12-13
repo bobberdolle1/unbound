@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Build native macOS installer package (.pkg) for UNBOUND.
-# Usage: ./scripts/build/build_pkg.sh [app_path] [output_pkg] [version]
+# Usage: bash ./scripts/build/build_pkg.sh [app_path] [output_pkg] [version]
 
 set -euo pipefail
 

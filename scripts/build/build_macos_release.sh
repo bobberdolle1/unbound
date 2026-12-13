@@ -131,7 +131,7 @@ unsafe_xattrs "$DMG_STAGE/Unbound.app"
 ln -s /Applications "$DMG_STAGE/Applications"
 hdiutil create -volname UNBOUND -srcfolder "$DMG_STAGE" -ov -format UDZO "$DIST/$NAME.dmg"
 
-"$ROOT/scripts/build/build_pkg.sh" "$APP" "$DIST/unbound-v${VERSION}-macOS-Installer.pkg" "$VERSION"
+bash "$ROOT/scripts/build/build_pkg.sh" "$APP" "$DIST/unbound-v${VERSION}-macOS-Installer.pkg" "$VERSION"
 
 SMOKE="$(mktemp -d)"
 ditto -x -k "$DIST/$NAME.zip" "$SMOKE"
