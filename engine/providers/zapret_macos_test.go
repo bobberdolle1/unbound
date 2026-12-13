@@ -216,6 +216,16 @@ func TestMacOSSocksRestoreRetriesDisable(t *testing.T) {
 	}
 }
 
+func TestMacOSUnknownProfileCannotActivateDefault(t *testing.T) {
+	p := NewZapretMacOSProvider("").(*ZapretMacOSProvider)
+	if _, err := p.resolveProfile("NonExistentProfile"); err == nil {
+		t.Fatal("an unknown profile must not select a system SOCKS configuration")
+	}
+	if profile, err := p.resolveProfile(""); err != nil || len(profile.Args) == 0 {
+		t.Fatalf("omitted profile should still resolve to the default: %v", err)
+	}
+}
+
 func TestMacOSProviderResolveProfileAliases(t *testing.T) {
 	p := NewZapretMacOSProvider("").(*ZapretMacOSProvider)
 

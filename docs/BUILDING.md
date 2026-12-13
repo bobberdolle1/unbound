@@ -12,7 +12,7 @@ make check
 ./scripts/build/build_linux.sh
 
 # macOS Universal GUI — только на macOS
-./scripts/build/build_darwin.sh universal
+bash ./scripts/build/build_darwin.sh universal
 ```
 
 ```powershell
@@ -52,17 +52,17 @@ make check
 ### 2. `scripts/build_all.sh`
 Единый Unix/Git-Bash диспетчер. Цель `all` собирает Linux CLI и нативный GUI текущего хоста; macOS `.app` никогда не кросс-собирается:
 ```bash
-./scripts/build_all.sh linux
-./scripts/build_all.sh windows     # только Windows Git Bash
-./scripts/build_all.sh darwin      # только macOS
-./scripts/build_all.sh all
+bash ./scripts/build_all.sh linux
+bash ./scripts/build_all.sh windows     # только Windows Git Bash
+bash ./scripts/build_all.sh darwin      # только macOS
+bash ./scripts/build_all.sh all
 ```
 
 ### 3. Платформенные скрипты
 ```bash
 GOARCH=amd64 ./scripts/build/build_linux.sh
 GOARCH=arm64 ./scripts/build/build_linux.sh
-./scripts/build/build_darwin.sh universal
+bash ./scripts/build/build_darwin.sh universal
 ```
 ```powershell
 .\scripts\build\build_windows.ps1
@@ -107,7 +107,7 @@ Windows job проверяется нативно через `scripts/build/buil
 
 ```bash
 ./scripts/check.sh
-./scripts/build/build_darwin.sh universal
+bash ./scripts/build/build_darwin.sh universal
 ```
 
 `act` на Mac всё равно использует Linux Docker и не может собрать/подписать Wails `.app`. Для полного локального аналога `build-macos` нужен нативный macOS runner с Xcode и `codesign`; публикация GitHub Release дополнительно требует `GITHUB_TOKEN`.

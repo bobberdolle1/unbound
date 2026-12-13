@@ -274,41 +274,17 @@ func TestE2E_InvalidFlag(t *testing.T) {
 // ──────────────────────────────────────────────────────────────────────────────
 
 func TestE2E_CLIHeadlessStartStop(t *testing.T) {
+	requirePhysicalCLI(t)
 	bin := buildTestBinary(t)
-
-	// Use an isolated, fully preseeded configuration so the privileged startup
-	// path has no network or developer-state dependency.
-	out, code := runBinaryWithEnv(t, bin, 5*time.Second, isolatedConfigEnv(t),
-		"--cli", "--debug", "--profile", "Standard HTTPS/QUIC")
-
-	// Skip if we lack privileges or the engine binary.
-	switch {
-	case strings.Contains(out, "privileges required"),
-		strings.Contains(out, "Run as administrator"),
-		strings.Contains(out, "Root privileges required"):
-		t.Skip("Requires root/admin privileges")
-	case strings.Contains(out, "не найден") || strings.Contains(out, "No bypass engine"):
-		t.Skip("No bypass engine binary available")
+	profile := "Standard HTTPS/QUIC"
+	if runtime.GOOS == "windows" {
+		profile = "rec"
 	}
-
-	// Verify CLI mode banner appeared.
-	if !strings.Contains(out, "UNBOUND") {
-		t.Errorf("missing UNBOUND banner in output: %.200s", out)
-	}
-	if !strings.Contains(out, "Profile:") {
-		t.Errorf("missing Profile: line in output: %.200s", out)
-	}
-
-	// Verify no panic.
-	if strings.Contains(out, "panic:") || strings.Contains(out, "runtime error") {
-		t.Fatalf("detected panic in CLI output: %s", out)
-	}
-
-	// Context timeout should kill the process (exit -1 or signal).
-	if code == 0 {
-		t.Log("CLI exited cleanly (engine may have failed to start)")
-	} else {
-		t.Logf("CLI exited with code %d (expected: killed by timeout)", code)
+	out, code := runBinaryWithEnv(t, bin, 30*time.Second, isolatedConfigEnv(t),
+		"--cli", "--debug", "--profile", profile, "--run-duration=1s")
+	if code != 0 || !strings.Contains(out, "UNBOUND") || !strings.Contains(out, "Profile:") ||
+		!engineStarted(out) || !strings.Contains(out, "Engine stopped") || strings.Contains(out, "Error stopping engine") {
+		t.Fatalf("expected a successful start and graceful shutdown, exit=%d\n%s", code, out)
 	}
 }
 

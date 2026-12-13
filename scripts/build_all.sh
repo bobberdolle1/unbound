@@ -139,9 +139,9 @@ build_darwin() {
 
     local args=()
     if [ "$DEBUG_MODE" = true ]; then
-        UNBOUND_VERSION="$ver" "$PROJECT_ROOT/scripts/build/build_darwin.sh" universal debug
+        UNBOUND_VERSION="$ver" bash "$PROJECT_ROOT/scripts/build/build_darwin.sh" universal debug
     else
-        UNBOUND_VERSION="$ver" "$PROJECT_ROOT/scripts/build/build_darwin.sh" universal
+        UNBOUND_VERSION="$ver" bash "$PROJECT_ROOT/scripts/build/build_darwin.sh" universal
     fi
 }
 

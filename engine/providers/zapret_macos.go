@@ -469,9 +469,10 @@ func (e *ZapretMacOSProvider) resolveProfile(name string) (macProfile, error) {
 		}
 	}
 
-	// Safe fallback to default profile if requested profile is not found
-	if def, ok := macBuiltinProfiles["Ultimate Bypass (Multi-Strategy)"]; ok {
-		return def, nil
+	// Only an omitted profile requests the default. A typo must never
+	// start tpws and replace the system proxy with a different strategy.
+	if nameTrimmed == "" {
+		return macBuiltinProfiles["Ultimate Bypass (Multi-Strategy)"], nil
 	}
 
 	return macProfile{}, fmt.Errorf("профиль не найден: %s", name)

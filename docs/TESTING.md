@@ -37,6 +37,14 @@ go test -v ./engine/providers/...
 sudo UNBOUND_FIREWALL_TEST=1 go test -v ./engine/providers/ -run Live
 ```
 
+Тесты с реальным запуском профиля меняют системные сетевые настройки даже при отдельном каталоге конфигурации. По умолчанию они не запускаются. Только на выделенном стенде с нужными правами и без постороннего прокси:
+
+```bash
+UNBOUND_PHYSICAL_ACCEPT=1 go test ./tests -run '^Test(CLIHeadlessMode|CLIWithInvalidProfile|E2E_CLIHeadlessStartStop)$' -count=1 -v
+```
+
+Сравните состояние сети до и после прогона. Завершение процесса по таймауту не считается успешной остановкой.
+
 ### Упаковка Windows `amd64`
 
 Из корня проекта на Windows:
