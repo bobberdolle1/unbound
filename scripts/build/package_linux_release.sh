@@ -87,5 +87,5 @@ rm -f "$ARCHIVE"
     cd "$WORK"
     tar --sort=name --format=posix --mtime="@$SOURCE_EPOCH" --owner=0 --group=0 --numeric-owner -cf - "$NAME" | gzip -n > "$ARCHIVE"
 )
-"$ROOT/scripts/release/verify_linux_package.sh" "$ARCHIVE" "$VERSION" "$ACTUAL_COMMIT" "$BUILD_CHANNEL" "$BUILD_DIRTY" "$SMOKE"
+bash "$ROOT/scripts/release/verify_linux_package.sh" "$ARCHIVE" "$VERSION" "$ACTUAL_COMMIT" "$BUILD_CHANNEL" "$BUILD_DIRTY" "$SMOKE"
 printf '%s\n' "$ARCHIVE"

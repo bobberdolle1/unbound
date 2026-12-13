@@ -54,11 +54,11 @@ go test ./tests -run '^TestWindowsPackagingIsolated$' -count=1
 ```bash
 commit="$(git rev-parse HEAD)"
 version="$(node -p "require('./wails.json').info.productVersion")"
-./scripts/build/package_linux_release.sh \
+bash ./scripts/build/package_linux_release.sh \
   --version "$version" --expected-commit "$commit" --mode local
 ```
 
-Скрипт создаёт локальный archive, извлекает его в временную директорию, проверяет `BUNDLE_SHA256SUMS.txt`, identity, права и команды `--version`, `--version --json`, `--help`, `--list-profiles --json`, `--test`. Для будущего release candidate используйте только чистый checkout и `scripts/release/local_release_linux.sh <VERSION> <COMMIT>`.
+Скрипт создаёт локальный archive, извлекает его в временную директорию, проверяет `BUNDLE_SHA256SUMS.txt`, identity, права и команды `--version`, `--version --json`, `--help`, `--list-profiles --json`, `--test`. Для будущего release candidate используйте только чистый checkout и `bash scripts/release/local_release_linux.sh <VERSION> <COMMIT>`.
 
 ### Bounded service graph (герметичные тесты)
 

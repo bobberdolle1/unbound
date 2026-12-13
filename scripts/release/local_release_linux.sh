@@ -18,7 +18,7 @@ cd "$ROOT"
 [[ "$(node -p "require('./frontend/package.json').version")" == "$VERSION" ]] || { printf 'frontend version does not match requested release version\n' >&2; exit 1; }
 
 bash ./scripts/ci/linux.sh all
-./scripts/build/package_linux_release.sh --version "$VERSION" --expected-commit "$EXPECTED_COMMIT" --mode release
+bash ./scripts/build/package_linux_release.sh --version "$VERSION" --expected-commit "$EXPECTED_COMMIT" --mode release
 archive="$ROOT/release/unbound-v${VERSION}-linux-amd64.tar.gz"
 [[ -f "$archive" ]] || { printf 'Linux release archive is missing after packaging\n' >&2; exit 1; }
 export UNBOUND_LINUX_ARCHIVE="$archive"
