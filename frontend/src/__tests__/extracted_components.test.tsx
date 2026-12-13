@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent } from '@testing-library/react';
+import { version as packageVersion } from '../../package.json';
 import { PlatformTitlebar } from '../components/shell/PlatformTitlebar';
 import { AppNavigation } from '../components/shell/AppNavigation';
 import { MainControlView } from '../components/views/MainControlView';
@@ -112,11 +113,11 @@ describe('Extracted Components Unit Tests', () => {
       expect(windowService.hideToTray).not.toHaveBeenCalled();
     });
 
-    it('renders fallback version v0.9.0 and privilege warning badge when privilegeError is set', () => {
+    it('shows the packaged version until the backend reports its version, alongside the privilege warning', () => {
       const { rerender } = render(
         <PlatformTitlebar platform="windows" appVersion="" privilegeError="Требуются права администратора." />
       );
-      expect(screen.getByText('v0.9.0')).toBeDefined();
+      expect(screen.getByText(`v${packageVersion}`)).toBeDefined();
       expect(screen.getByText('NO ADMIN ⚠')).toBeDefined();
       expect(screen.queryByText(/^ADMIN$/)).toBeNull();
 

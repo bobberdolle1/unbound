@@ -1,4 +1,5 @@
 import React from 'react';
+import { version as packageVersion } from '../../../package.json';
 import { UILogo, UIMinimize, UIMaximize, UIX, UICheck } from '../icons';
 import { windowService } from '../../services/window';
 
@@ -15,7 +16,7 @@ export const PlatformTitlebar: React.FC<PlatformTitlebarProps> = ({
 }) => {
   const isMac = platform === 'darwin';
   const isWin = platform === 'windows' || platform === 'win32';
-  const versionDisplay = appVersion ? `v${appVersion}` : 'v0.9.0';
+  const versionDisplay = `v${appVersion || packageVersion}`;
   const hasPrivilegeError = Boolean(privilegeError);
 
   return (
