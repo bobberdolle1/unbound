@@ -32,6 +32,7 @@ try {
     throw "UAC_SHELLEXECUTE_FAILED: $($_.Exception.Message)"
 }
 if ($null -eq $process) { throw 'UAC_SHELLEXECUTE_FAILED: elevated preflight controller did not start.' }
+$null = $process.Handle
 Write-Output "UAC_REQUEST_ISSUED processId=$($process.Id) bundle=$bundle"
 
 $readyPath = Join-Path $bundle 'elevated-ready.json'

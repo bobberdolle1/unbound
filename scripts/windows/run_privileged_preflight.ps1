@@ -97,6 +97,7 @@ function Invoke-LauncherSmoke([string]$LauncherPath) {
     $stderr = Join-Path $bundle "$name.stderr.log"
     $process = Start-Process -FilePath $env:ComSpec -ArgumentList '/d','/c',"`"$LauncherPath`"" -PassThru -RedirectStandardOutput $stdout -RedirectStandardError $stderr
     try {
+        $null = $process.Handle
         Start-Sleep -Seconds 8
         $started = @(Get-ProcessTreeIds $process.Id | ForEach-Object { Get-Process -Id $_ -ErrorAction SilentlyContinue } | Where-Object { $_.ProcessName -in 'Unbound','winws2' }).Count -gt 0
         if (-not $started -and $name -eq 'general_autotune.cmd' -and $process.HasExited) {
@@ -149,6 +150,7 @@ foreach ($engine in $profileSets.PSObject.Properties) {
         $stderr = Join-Path $bundle "$name.stderr.log"
         Write-Host "[2/6] WINWS2 LIFECYCLE: $profile"
         $process = Start-Process -FilePath $exe -ArgumentList '--cli',"`"--profile=$profile`"","--run-duration=$($ProfileSeconds)s" -WindowStyle Hidden -PassThru -RedirectStandardOutput $stdout -RedirectStandardError $stderr
+        $null = $process.Handle
         $readyDeadline = (Get-Date).AddSeconds(10)
         do {
             $owned = @(Get-ProcessTreeIds $process.Id | ForEach-Object { Get-Process -Id $_ -ErrorAction SilentlyContinue } | Where-Object { $_.ProcessName -eq 'winws2' } | Select-Object -ExpandProperty Id)
@@ -162,7 +164,7 @@ foreach ($engine in $profileSets.PSObject.Properties) {
         $timedOut = -not $process.WaitForExit(($ProfileSeconds + 120) * 1000)
         if (-not $timedOut) {
             $process.WaitForExit()
-            $exitCode = [int]$process.ExitCode
+            $exitCode = $process.ExitCode
         } else {
             Stop-TrackedProcessTree $process
             $exitCode = $null
@@ -186,11 +188,14 @@ $autotune = @(Invoke-Captured 'autotune' @('--cli','--autotune',"--run-duration=
 $result.autotune = $autotune
 $autoTuneError = Test-AutoTuneTerminalResult $autotune -AllowNoWinner
 if ($autoTuneError) { throw "AUTOTUNE_FAILED: $autoTuneError" }
-Write-Host '[4/6] DOCTOR'
 $result.stages += [pscustomobject]@{ name='AUTOTUNE'; status='PASS' }
-$result.doctor = @(Invoke-Captured 'doctor' @('--test') 90 | Select-Object -Last 1)[0]
-$result.stages += [pscustomobject]@{ name='DOCTOR'; status=if($result.doctor.exitCode -eq 0 -and -not $result.doctor.timedOut){'PASS'}else{'FAIL'} }
-if ($result.stages[-1].status -ne 'PASS') { throw 'DOCTOR_FAILED' }
+Write-Host '[4/6] CLI TLS probes'
+$probe = @(Invoke-Captured 'tls' @('--test') 90 | Select-Object -Last 1)[0]
+$result.tlsProbe = $probe
+$stage = Get-TlsProbeStage $probe.exitCode $probe.timedOut $probe.stdout
+$result.stages += $stage
+if ($stage.status -ne 'PASS') { throw "TLS report failed: $($stage.error)" }
+Write-Host "TLS report complete. Reachable: $($stage.reachable.Count); failed: $($stage.failed.Count)."
 Write-Host '[5/6] LAUNCHERS'
 
 $result.launchers = @(

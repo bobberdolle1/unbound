@@ -21,6 +21,10 @@ Describe 'offline physical acceptance harness helpers' {
         Import-HarnessFunctions @('Save-Results', 'Get-ProcessTreeIds', 'Stop-HarnessProcessTree', 'Register-HarnessProcess', 'Invoke-Captured', 'Get-RecommendedStageResult', 'Get-CapturedStageResult')
     }
 
+    BeforeEach {
+        $script:trackedProcesses = @()
+    }
+
     It 'persists the latest complete JSON result without leaving a temporary file' {
         $resultPath = Join-Path $TestDrive 'result.json'
         $results = [ordered]@{ status = 'RUNNING'; sequence = 1 }
@@ -81,7 +85,6 @@ Describe 'offline physical acceptance harness helpers' {
 
     It 'captures a completed process exit code without a stale process state' {
         $bundle = $TestDrive
-        $trackedProcesses = @()
 
         $capture = Invoke-Captured 'exit-zero' $env:ComSpec @('/d','/c','exit 0') 5
 
@@ -89,22 +92,42 @@ Describe 'offline physical acceptance harness helpers' {
         $capture.exitCode | Should Be 0
     }
 
-    It 'fails kernel and doctor stages on process failure or timeout' {
-        (Get-CapturedStageResult 'KERNEL' ([pscustomobject]@{ timedOut=$false; exitCode=0 })).status | Should Be 'PASS'
-        (Get-CapturedStageResult 'DOCTOR' ([pscustomobject]@{ timedOut=$false; exitCode=1 })).status | Should Be 'FAIL'
-        (Get-CapturedStageResult 'DOCTOR' ([pscustomobject]@{ timedOut=$true; exitCode=$null })).error | Should Be 'PROCESS_TIMEOUT'
+    It 'does not coerce a failed child or absent exit code to success' {
+        $bundle = $TestDrive
+        $capture = Invoke-Captured 'exit-failure' $env:ComSpec @('/d','/c','exit 17') 5
+        $capture.exitCode | Should Be 17
+        (Get-CapturedStageResult 'KERNEL' $capture).status | Should Be 'FAIL'
+        (Get-CapturedStageResult 'KERNEL' ([pscustomobject]@{ timedOut=$false; exitCode=$null })).status | Should Be 'FAIL'
+        (Get-CapturedStageResult 'KERNEL' ([pscustomobject]@{ timedOut=$true; exitCode=$null })).error | Should Be 'PROCESS_TIMEOUT'
+    }
+
+    It 'distinguishes a complete TLS report with outages from missing or duplicate evidence' {
+        $path = Join-Path $TestDrive 'tls.txt'
+        $lines = @('x YouTube FAIL (timeout)','x Discord FAIL (timeout)','x Instagram FAIL (timeout)','+ Cloudflare OK (75 ms)','+ Ozon OK (35 ms)')
+        $lines | Set-Content -LiteralPath $path
+        $stage = Get-TlsProbeStage 0 $false $path
+        $stage.status | Should Be 'PASS'
+        ($stage.reachable -join ',') | Should Be 'Cloudflare,Ozon'
+        ($stage.failed -join ',') | Should Be 'YouTube,Discord,Instagram'
+        (Get-TlsProbeStage 17 $false $path).status | Should Be 'FAIL'
+        (Get-TlsProbeStage $null $false $path).status | Should Be 'FAIL'
+        (Get-TlsProbeStage $null $true $path).error | Should Be 'PROCESS_TIMEOUT'
+        $lines[0..3] | Set-Content -LiteralPath $path
+        (Get-TlsProbeStage 0 $false $path).error | Should Be 'INCOMPLETE_TLS_REPORT'
+        $lines[0] | Add-Content -LiteralPath $path
+        (Get-TlsProbeStage 0 $false $path).error | Should Be 'DUPLICATE_TLS_TARGET'
     }
 
     It 'fails closed unless every required acceptance stage passes exactly once' {
         Import-HarnessFunctions @('Get-AcceptanceVerdict')
-        $required = @('CLEAN_WINDOW','KERNEL','RECOMMENDED_FIELD','DOCTOR','CONCURRENT_START','AUTOTUNE','LAUNCHERS','CLEANUP')
+        $required = @('CLEAN_WINDOW','KERNEL','RECOMMENDED_FIELD','TLS_PROBE_OUTPUT','CONCURRENT_START','AUTOTUNE','LAUNCHERS','CLEANUP')
         $passing = @($required | ForEach-Object { [pscustomobject]@{ name=$_; status='PASS' } })
         (Get-AcceptanceVerdict $passing) | Should Be 'PASS'
-        (Get-AcceptanceVerdict @($passing + [pscustomobject]@{ name='DOCTOR'; status='FAIL' })) | Should Be 'FAIL'
+        (Get-AcceptanceVerdict @($passing + [pscustomobject]@{ name='TLS_PROBE_OUTPUT'; status='FAIL' })) | Should Be 'FAIL'
         (Get-AcceptanceVerdict @($passing | Where-Object name -ne 'CLEANUP')) | Should Be 'FAIL'
         (Get-AcceptanceVerdict @($passing + [pscustomobject]@{ name='AUTOTUNE'; status='PASS' })) | Should Be 'FAIL'
-        $doctorFailure = @($passing | ForEach-Object { [pscustomobject]@{ name=$_.name; status=$_.status } })
-        ($doctorFailure | Where-Object name -eq 'DOCTOR').status = 'FAIL'
-        (Get-AcceptanceVerdict $doctorFailure) | Should Be 'FAIL'
+        $tlsFailure = @($passing | ForEach-Object { [pscustomobject]@{ name=$_.name; status=$_.status } })
+        ($tlsFailure | Where-Object name -eq 'TLS_PROBE_OUTPUT').status = 'FAIL'
+        (Get-AcceptanceVerdict $tlsFailure) | Should Be 'FAIL'
     }
 }

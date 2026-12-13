@@ -22,6 +22,8 @@ GitHub release immutability is not currently enforced by repository settings, so
 
 ### Windows: публичный архив и физическая приёмка
 
+`TLS_PROBE_OUTPUT` проверяет, что `--test` завершился и вернул по одному результату для каждой из пяти целей. `PASS` относится к полноте отчёта. Смотрите `reachable` и `failed` отдельно: TLS на текущем маршруте не подтверждает работу приложения, воспроизведение видео или эффект UNBOUND. Для полной диагностики используйте Doctor в интерфейсе.
+
 - `release/unbound-v<VERSION>-windows-amd64.zip` — единственный Windows-архив для публикации. В нём остаются штатные CLI-лаунчеры `.cmd`, документация, лицензии, `ENGINE_PROVENANCE.json` и `CANDIDATE.json`.
 - `release/unbound-v<VERSION>-windows-amd64-qa.zip` — локальный комплект с тем же `Unbound.exe` и скриптами приёмки. Не загружайте его в GitHub, не включайте в публичные манифесты. SHA-256 обоих ZIP и исполняемого файла записаны в локальном `release/windows-release-evidence.json`.
 - Распаковывайте архивы в **разные пустые каталоги**. У каждого собственный `BUNDLE_SHA256SUMS.txt`; сверяйте все файлы, включая `CANDIDATE.json`, и SHA-256 бинарника. Добавление QA-скриптов в публичный каталог нарушит проверку целостности.

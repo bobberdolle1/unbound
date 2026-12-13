@@ -33,8 +33,10 @@ function Stop-Tree([Diagnostics.Process]$Process) {
 function Invoke-BoundedCommand([string]$Name, [string]$FilePath, [string[]]$Arguments, [int]$TimeoutSeconds) {
     $safe = ($Name -replace '[^A-Za-z0-9_.-]', '_'); $stdout = Join-Path $commandDirectory "$safe.stdout.log"; $stderr = Join-Path $commandDirectory "$safe.stderr.log"
     $started = Get-Date; $process = Start-Process -FilePath $FilePath -ArgumentList $Arguments -PassThru -RedirectStandardOutput $stdout -RedirectStandardError $stderr
+    # Keep the real exit status available after WaitForExit on Windows PowerShell 5.1.
+    $null = $process.Handle
     $timedOut = -not $process.WaitForExit($TimeoutSeconds * 1000); $cleanup = $true; $exitCode = $null
-    if ($timedOut) { $cleanup = Stop-Tree $process } else { $process.WaitForExit(); $exitCode = [int]$process.ExitCode }
+    if ($timedOut) { $cleanup = Stop-Tree $process } else { $process.WaitForExit(); $exitCode = $process.ExitCode }
     $record = [ordered]@{name=$Name; file=$FilePath; arguments=$Arguments; started_at=$started.ToString('o'); finished_at=(Get-Date).ToString('o'); process_id=$process.Id; timeout_seconds=$TimeoutSeconds; timed_out=$timedOut; exit_code=$exitCode; stdout=$stdout; stderr=$stderr; cleanup_succeeded=$cleanup}
     $results.commands += [pscustomobject]$record
     Save-Result
@@ -93,7 +95,10 @@ try {
     Set-Stage PROFILE_LIFECYCLE 'PASS' 'Recommended and Universal bounded lifecycle records retained.'
     $recommended=Invoke-BoundedCommand 'recommended-smoke' $exe @('--cli','--profile','rec','--run-duration=30s') 90; Set-Stage RECOMMENDED_SMOKE $(if(!$recommended.timed_out -and $recommended.exit_code -eq 0){'PASS'}elseif($recommended.timed_out){'TIMEOUT'}else{'FAIL'}) "stdout=$($recommended.stdout); stderr=$($recommended.stderr)"
     if ($results.stages.RECOMMENDED_SMOKE.status -ne 'PASS') { throw 'Recommended smoke failed.' }
-    if (-not (Test-CommandStage DOCTOR 'doctor' $exe @('--test') 120)) { throw 'Doctor failed.' }
+    $probe = Invoke-BoundedCommand 'tls' $exe @('--test') 120
+    $tls = Get-TlsProbeStage $probe.exit_code $probe.timed_out $probe.stdout
+    Set-Stage $tls.name $tls.status ($tls | ConvertTo-Json -Compress)
+    if ($tls.status -ne 'PASS') { throw "TLS report failed: $($tls.error)" }
     $autotune = Invoke-BoundedCommand 'autotune' $exe @('--cli','--autotune','--run-duration=20s') $AutoTuneTimeoutSeconds
     $autoError = Test-AutoTuneTerminalResult ([pscustomobject]@{timedOut=$autotune.timed_out; exitCode=$autotune.exit_code; stdout=$autotune.stdout})
     Set-Stage AUTOTUNE $(if($autotune.timed_out){'TIMEOUT'}elseif($autoError){'FAIL'}else{'PASS'}) "$autoError stdout=$($autotune.stdout); stderr=$($autotune.stderr)"
@@ -113,11 +118,16 @@ try {
         $record = Invoke-BoundedCommand "launcher-$([IO.Path]::GetFileNameWithoutExtension($launcherName))" $env:ComSpec @('/d','/c',("`"$launcher`"")) 20
         $output = if (Test-Path $record.stdout) { Get-Content $record.stdout -Raw } else { '' }
         $started = $output -match [regex]::Escape($launcherPatterns[$launcherName])
-        if (-not $started -or -not $record.cleanup_succeeded) { $launcherOK = $false }
+        if (-not $started -or -not $record.cleanup_succeeded -or (-not $record.timed_out -and $record.exit_code -ne 0)) { $launcherOK = $false }
         if (Get-Process Unbound,winws2 -ErrorAction SilentlyContinue) { throw 'Unexpected process after launcher smoke; manual inspection required.' }
     }
     Set-Stage LAUNCHERS $(if($launcherOK){'PASS'}else{'FAIL'}) 'Individual launcher records retained; bounded long-running launchers are terminated after startup evidence.'
-} catch { $results.harness_error=$_.Exception.Message; foreach($stage in 'ARTIFACT_IDENTITY','CLEAN_DATA_PLANE','KERNEL_ACCEPTANCE','PROFILE_LIFECYCLE','RECOMMENDED_SMOKE','DOCTOR','AUTOTUNE','LAUNCHERS'){if(-not $results.stages.Contains($stage)){Set-Stage $stage 'FAIL' "harness error: $($_.Exception.Message)"}} } finally {
+} catch {
+    $results.harness_error = $_.Exception.Message
+    foreach ($stage in 'ARTIFACT_IDENTITY','CLEAN_DATA_PLANE','KERNEL_ACCEPTANCE','PROFILE_LIFECYCLE','RECOMMENDED_SMOKE','TLS_PROBE_OUTPUT','AUTOTUNE','LAUNCHERS') {
+        if (-not $results.stages.Contains($stage)) { Set-Stage $stage 'FAIL' "harness error: $($results.harness_error)" }
+    }
+} finally {
     $env:APPDATA = $previousAppData
     $left = @(Get-Process Unbound,winws2 -ErrorAction SilentlyContinue | Select-Object ProcessName,Id)
     $failedCleanup = @($results.commands | Where-Object { -not $_.cleanup_succeeded })

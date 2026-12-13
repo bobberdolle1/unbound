@@ -111,6 +111,7 @@ $ReportData.Phases['Reference'] = Measure-WithoutEngine 'Initial system route; V
 Read-Host 'Prepare the independent laboratory route manually, then press ENTER'
 $ReportData.Phases['Baseline'] = Measure-WithoutEngine 'Current system route; no UNBOUND engine detected'
 $unboundJob = Start-Process -FilePath $ExePath -ArgumentList "--cli --profile=`"$ProfileName`" --run-duration=45s" -Verb RunAs -PassThru
+$null = $unboundJob.Handle
 Start-Sleep -Seconds 5
 $stateC = Get-SystemState
 if ($unboundJob.HasExited -or -not $stateC.WinwsActive) { throw 'Engine startup not confirmed.' }

@@ -90,6 +90,26 @@ function Assert-WindowsExecutable([string]$Root, $Candidate) {
     Assert-WindowsIdentity $identity $Candidate.version $Candidate.candidate_commit
 }
 
+# --test reports TLS handshakes, not Doctor. A complete report can contain failures.
+function Get-TlsProbeStage($ExitCode, [bool]$TimedOut, [string]$Stdout) {
+    $stage = [pscustomobject]@{
+        name='TLS_PROBE_OUTPUT'; status='FAIL'; error=$null; at=(Get-Date).ToString('o')
+        reachable=@(); failed=@()
+    }
+    if ($TimedOut) { $stage.error='PROCESS_TIMEOUT'; return $stage }
+    if ($null -eq $ExitCode -or $ExitCode -ne 0) { $stage.error='PROCESS_FAILED'; return $stage }
+    $pending = @('YouTube','Discord','Instagram','Cloudflare','Ozon')
+    foreach ($line in Get-Content -LiteralPath $Stdout -ErrorAction Stop) {
+        if ($line -cnotmatch '^\s*\S+\s+(YouTube|Discord|Instagram|Cloudflare|Ozon)\s+(OK|FAIL)\s+\(.+\)\s*$') { continue }
+        $target = $Matches[1]
+        if ($target -notin $pending) { $stage.error='DUPLICATE_TLS_TARGET'; return $stage }
+        $pending = @($pending | Where-Object { $_ -ne $target })
+        if ($Matches[2] -eq 'OK') { $stage.reachable += $target } else { $stage.failed += $target }
+    }
+    if ($pending.Count) { $stage.error='INCOMPLETE_TLS_REPORT' } else { $stage.status='PASS' }
+    return $stage
+}
+
 function Test-AutoTuneTerminalResult([pscustomobject]$Capture, [switch]$AllowNoWinner) {
     if ($Capture.timedOut) { return 'PROCESS_TIMEOUT' }
     if (-not (Test-Path -LiteralPath $Capture.stdout -PathType Leaf)) { return 'AUTOTUNE_RESULT_MISSING' }

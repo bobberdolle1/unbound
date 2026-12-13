@@ -82,6 +82,8 @@ function Start-AcceptanceStatusWindow {
     }
 }
 function Register-HarnessProcess([Diagnostics.Process]$Process) {
+    # Windows PowerShell 5.1 loses ExitCode after exit unless the handle is retained.
+    $null = $Process.Handle
     $script:trackedProcesses += $Process
     return $Process
 }
@@ -116,7 +118,7 @@ function Invoke-Captured([string]$Name, [string]$FilePath, [string[]]$Arguments,
         $exitCode = $null
     } else {
         $process.WaitForExit()
-        $exitCode = [int]$process.ExitCode
+        $exitCode = $process.ExitCode
     }
     [pscustomobject]@{ name = $Name; exitCode = $exitCode; timedOut = $timedOut; stdout = $stdout; stderr = $stderr }
 }
@@ -169,7 +171,7 @@ function Invoke-WebProbes {
 }
 
 function Get-AcceptanceVerdict([object[]]$Stages) {
-    $requiredStages = @('CLEAN_WINDOW','KERNEL','RECOMMENDED_FIELD','DOCTOR','CONCURRENT_START','AUTOTUNE','LAUNCHERS','CLEANUP')
+    $requiredStages = @('CLEAN_WINDOW','KERNEL','RECOMMENDED_FIELD','TLS_PROBE_OUTPUT','CONCURRENT_START','AUTOTUNE','LAUNCHERS','CLEANUP')
     foreach ($stageName in $requiredStages) {
         $stageRecords = @($Stages | Where-Object { $_.name -eq $stageName })
         if ($stageRecords.Count -ne 1 -or $stageRecords[0].status -ne 'PASS') {
@@ -286,7 +288,7 @@ function Invoke-RecommendedMatrix([string]$FilePath) {
         $exitCode = $null
     } else {
         $process.WaitForExit()
-        $exitCode = [int]$process.ExitCode
+        $exitCode = $process.ExitCode
     }
     [pscustomobject]@{ exitCode=$exitCode; timedOut=$timedOut; activeState=$activeState; ownedAcrossProbes=$owned; probes=$probes; stdout=$stdout; stderr=$stderr }
 }
@@ -337,6 +339,7 @@ function Invoke-ProfileOwnershipSmoke([string]$FilePath, [int]$DurationSeconds) 
                 $startConflicts++
             } else {
                 $process.WaitForExit()
+                if ($process.ExitCode -ne 0) { $startConflicts++ }
             }
             $aliveAfterStop = if ($winwsPid) { $null -ne (Get-Process -Id $winwsPid -ErrorAction SilentlyContinue) } else { $true }
             if ($aliveAfterStop) { $startConflicts++ }
@@ -423,7 +426,7 @@ function Invoke-LauncherSmoke([string]$LauncherPath) {
     $results.stages += Get-CapturedStageResult 'KERNEL' $results.kernelAcceptance
     if ($results.stages[-1].status -ne 'PASS') { throw "Kernel acceptance failed closed: $($results.stages[-1].error)" }
     Write-ProgressLine 'KERNEL PASSED'
-    Write-ProgressLine '[2/6] Running 14-profile lifecycle checks...'
+    Write-ProgressLine '[2/6] Running built-in profile lifecycle checks...'
     $results.ownershipSmoke = Invoke-ProfileOwnershipSmoke $exe ([Math]::Min($ProfileSeconds, 10))
     $results.stages += [pscustomobject]@{ name='CONCURRENT_START'; status=$results.ownershipSmoke.status; error=$results.ownershipSmoke.error; at=(Get-Date).ToString('o') }
     if ($results.stages[-1].status -ne 'PASS') { throw "Profile ownership acceptance failed closed: $($results.stages[-1].error)" }
@@ -433,11 +436,13 @@ function Invoke-LauncherSmoke([string]$LauncherPath) {
     $results.stages += Get-RecommendedStageResult $results.recommendedField
     if ($results.stages[-1].status -ne 'PASS') { throw "Recommended field acceptance failed closed: $($results.stages[-1].error)" }
     Write-ProgressLine 'RECOMMENDED_FIELD PASSED'
-    Write-ProgressLine '[4/6] Running Doctor diagnostic probe...'
-    $results.elevatedDoctor = Invoke-Captured 'doctor' $exe @('--test') 90
-    $results.stages += Get-CapturedStageResult 'DOCTOR' $results.elevatedDoctor
-    if ($results.stages[-1].status -ne 'PASS') { throw "Doctor acceptance failed closed: $($results.stages[-1].error)" }
-    Write-ProgressLine 'DOCTOR PASSED'
+    Write-ProgressLine '[4/6] Collecting CLI TLS probes...'
+    $probe = Invoke-Captured 'tls' $exe @('--test') 90
+    $results.tlsProbe = $probe
+    $stage = Get-TlsProbeStage $probe.exitCode $probe.timedOut $probe.stdout
+    $results.stages += $stage
+    if ($stage.status -ne 'PASS') { throw "TLS report failed: $($stage.error)" }
+    Write-ProgressLine "TLS report complete. Reachable: $($stage.reachable.Count); failed: $($stage.failed.Count)."
     Write-ProgressLine '[5/6] Running AutoTune benchmark...'
     $results.autoTune = Invoke-Captured 'autotune' $exe @('--cli','--autotune',"--run-duration=$($ProfileSeconds)s") $AutoTuneSeconds
     $autoError = Test-AutoTuneTerminalResult $results.autoTune
