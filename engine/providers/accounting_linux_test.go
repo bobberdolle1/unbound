@@ -147,6 +147,37 @@ func TestConntrackAccountingLifecycle(t *testing.T) {
 	}
 }
 
+func TestConntrackAccountingManagedTables(t *testing.T) {
+	const v4 = "# Warning: table ip filter is managed by iptables-nft, do not touch!\n"
+	const v6 = "# Warning: table ip6 nat is managed by iptables-nft, do not touch!\n"
+	dir := t.TempDir()
+	t.Setenv("PATH", dir)
+	for _, tc := range []struct {
+		name, warnings, save4, save6 string
+		want                         bool
+	}{
+		{"verified dual stack", v4 + v6, "echo '*filter'; echo COMMIT", "echo '*nat'; echo COMMIT", true},
+		{"only IPv4", v4, "echo '*filter'; echo COMMIT", "exit 1", true},
+		{"other consumer", v4 + v6, "echo '*filter'; echo COMMIT", "echo '*nat'; echo '-m connbytes --connbytes 1:6'; echo COMMIT", false},
+		{"missing table", v4, "echo '*nat'; echo COMMIT", "", false},
+		{"failed dump", v4, "echo '*filter'; echo COMMIT; exit 1", "", false},
+		{"partial dump", v4, "echo '*filter'; echo '*nat'; echo COMMIT", "", false},
+		{"save warning", v4, "echo '*filter'; echo COMMIT; echo warning >&2", "", false},
+		{"unexpected warning", v4 + "other warning\n", "echo '*filter'; echo COMMIT", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for name, body := range map[string]string{"iptables-nft-save": tc.save4, "ip6tables-nft-save": tc.save6} {
+				if err := os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/sh\n"+body+"\n"), 0700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if got := managedTablesUnused([]byte(tc.warnings)); got != tc.want {
+				t.Fatalf("managedTablesUnused = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestConntrackAccountingConsumers(t *testing.T) {
 	for _, rule := range []string{
 		"ct original packets 1-6", "ct reply bytes > 1024", "ct avgpkt 50",

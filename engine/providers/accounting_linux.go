@@ -107,6 +107,7 @@ func (a *conntrackAccounting) restore() error {
 // Include directionless and reply counters, average packet size, and
 // connbytes through both the nft compatibility layer and legacy xtables.
 var accountingRule = regexp.MustCompile(`\bct\s+((original|reply)\s+)?(packets|bytes|avgpkt)\b|connbytes`)
+var nftManagedTable = regexp.MustCompile(`^# Warning: table (ip6?) (filter|mangle|nat|raw|security) is managed by iptables-nft, do not touch!$`)
 
 func conntrackAccountingUnused() bool {
 	// nft cannot see legacy tables, and iptables-save may be an nft shim.
@@ -115,17 +116,68 @@ func conntrackAccountingUnused() bool {
 		if os.IsNotExist(err) || (err == nil && len(tables) == 0) {
 			continue
 		}
-		if err != nil || !noAccountingRules(family+"tables-legacy-save") {
+		if err != nil {
+			return false
+		}
+		if _, ok := accountingSave(family + "tables-legacy-save"); !ok {
 			return false
 		}
 	}
-	return noAccountingRules("nft", "-n", "list", "ruleset")
+	_, warnings, ok := accountingDump("nft", "-n", "list", "ruleset")
+	return ok && managedTablesUnused(warnings)
 }
 
-func noAccountingRules(command string, args ...string) bool {
+// nft warns about ownership even for a read-only listing. Confirm every
+// reported table via its native frontend before trusting the absence of
+// connbytes. Other warnings or incomplete dumps still veto restoration.
+func managedTablesUnused(warnings []byte) bool {
+	var ipv4, ipv6 []byte
+	for line := range bytes.Lines(warnings) {
+		match := nftManagedTable.FindSubmatch(bytes.TrimSuffix(line, []byte{'\n'}))
+		if match == nil {
+			return false
+		}
+		dump := &ipv4
+		if string(match[1]) == "ip6" {
+			dump = &ipv6
+		}
+		if *dump == nil {
+			out, ok := accountingSave(string(match[1]) + "tables-nft-save")
+			if !ok {
+				return false
+			}
+			*dump = out
+		}
+		if !hasSavedTable(*dump, match[2]) {
+			return false
+		}
+	}
+	return true
+}
+
+func hasSavedTable(dump, table []byte) bool {
+	found := false
+	for line := range bytes.Lines(dump) {
+		line = bytes.TrimSuffix(line, []byte{'\n'})
+		if len(line) > 0 && line[0] == '*' {
+			found = bytes.Equal(line[1:], table)
+		} else if found && string(line) == "COMMIT" {
+			return true
+		}
+	}
+	return false
+}
+
+func accountingSave(command string) ([]byte, bool) {
+	out, warnings, ok := accountingDump(command)
+	return out, ok && len(warnings) == 0
+}
+
+func accountingDump(command string, args ...string) ([]byte, []byte, bool) {
 	var warnings bytes.Buffer
 	cmd := exec.Command(command, args...)
+	cmd.Env = append(cmd.Environ(), "LC_ALL=C")
 	cmd.Stderr = &warnings
 	out, err := cmd.Output()
-	return err == nil && warnings.Len() == 0 && !accountingRule.Match(out)
+	return out, warnings.Bytes(), err == nil && !accountingRule.Match(out)
 }
