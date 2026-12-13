@@ -26,6 +26,58 @@ func scopeTarget() Target {
 	return Target{URL: "https://www.youtube.com/generate_204", Transport: observatory.TransportTCP, AddressFamily: observatory.AddressFamilyAny}
 }
 
+func TestScopeStopsAfterFirstVerifiedRecovery(t *testing.T) {
+	req := request(tlsStrategy("first"), tlsStrategy("second"), tlsStrategy("third"))
+	scope := ServiceScopeSnapshot{Target: req.Target, Edges: []ServiceScopeEdge{{IP: net.ParseIP("192.0.2.1"), Family: observatory.AddressFamilyIPv4}}}
+	failure := observation("failed", false, "192.0.2.1", req.Target.URL)
+	// Baseline, one unsuccessful comparison, then a verified recovery.
+	observations := append([]observatory.ObservationResult{failure, failure, failure, failure}, verifiedSequence("fixed")...)
+	executor := &fakeExecutor{}
+	got := RunServiceScope(context.Background(), req, scope, &fakeObserver{results: observations}, executor, supportedPreflight{PreflightSupported}, fakeAssets{})
+	if got.Status != StatusCompletedSelected || !got.StateRestored || len(got.Experiments) != 2 || got.SelectedStrategyID != got.Experiments[1].StrategyID || got.ServiceScope.Status != ServiceScopeVerifiedFixed {
+		t.Fatalf("unexpected selection: %+v", got)
+	}
+	if countCalls(executor.calls, "activate") != 2 || countCalls(executor.calls, "deactivate") != 2 || countCalls(executor.calls, "restore") != 1 {
+		t.Fatalf("unexpected candidate lifecycle: %v", executor.calls)
+	}
+}
+
+func TestScopeRestoreFailureInvalidatesFirstVerifiedRecovery(t *testing.T) {
+	req := request(tlsStrategy("first"), tlsStrategy("second"))
+	scope := ServiceScopeSnapshot{Target: req.Target, Edges: []ServiceScopeEdge{{IP: net.ParseIP("192.0.2.1"), Family: observatory.AddressFamilyIPv4}}}
+	observations := append([]observatory.ObservationResult{observation("base", false, "192.0.2.1", req.Target.URL)}, verifiedSequence("fixed")...)
+	executor := &fakeExecutor{verifyRestoredErr: errors.New("profile not restored")}
+	got := RunServiceScope(context.Background(), req, scope, &fakeObserver{results: observations}, executor, supportedPreflight{PreflightSupported}, fakeAssets{})
+	if got.Status != StatusStateRestoreFailed || got.StateRestored || got.SelectedStrategyID != "" || got.SelectedFingerprint != "" || countCalls(executor.calls, "activate") != 1 {
+		t.Fatalf("restore failure must invalidate selection: %+v calls=%v", got, executor.calls)
+	}
+}
+
+type cancellingScopeObserver struct {
+	cancel context.CancelFunc
+	calls  int
+}
+
+func (o *cancellingScopeObserver) Observe(_ context.Context, url string, _ observatory.Options) (observatory.ObservationResult, error) {
+	o.calls++
+	if o.calls == 2 {
+		o.cancel()
+	}
+	return observation("timeout", false, "192.0.2.1", url), nil
+}
+
+func TestScopeCancelledDuringClassifiedFailureDoesNotActivate(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	req := request(tlsStrategy("first"))
+	scope := ServiceScopeSnapshot{Target: req.Target, Edges: []ServiceScopeEdge{{IP: net.ParseIP("192.0.2.1"), Family: observatory.AddressFamilyIPv4}}}
+	executor := &fakeExecutor{}
+	got := RunServiceScope(ctx, req, scope, &cancellingScopeObserver{cancel: cancel}, executor, supportedPreflight{PreflightSupported}, fakeAssets{})
+	if got.Status != StatusCancelled || !got.StateRestored || got.SelectedStrategyID != "" || countCalls(executor.calls, "activate") != 0 {
+		t.Fatalf("cancelled run: %+v calls=%v", got, executor.calls)
+	}
+}
+
 func TestResolveServiceScopeCanonicalDeduplicated(t *testing.T) {
 	scope, err := ResolveServiceScope(context.Background(), scopeTarget(), scopeResolverFixture{addresses: []netip.Addr{netip.MustParseAddr("2001:db8::2"), netip.MustParseAddr("192.0.2.2"), netip.MustParseAddr("192.0.2.1"), netip.MustParseAddr("192.0.2.2"), netip.MustParseAddr("2001:db8::1")}})
 	if err != nil {

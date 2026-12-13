@@ -170,6 +170,9 @@ func newCandidateSession(parent context.Context, executor Executor) *candidateSe
 }
 
 func (s *candidateSession) Activate(ctx context.Context, candidate ExecutableCandidate) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	s.activated = true
 	return s.executor.Activate(ctx, candidate)
 }
@@ -368,6 +371,9 @@ func runCandidate(ctx context.Context, request Request, policy Policy, observer 
 		}
 	}()
 	if err := session.Activate(ctx, candidate); err != nil {
+		if err == ctx.Err() {
+			return inconclusive(experiment, "ACTIVATION_INTERRUPTED", err)
+		}
 		experiment.Outcome = OutcomeLifecycleFailure
 		experiment.RejectionReasons = append(experiment.RejectionReasons, Reason{Code: "ACTIVATION_FAILED", Detail: err.Error()})
 		return experiment
@@ -475,6 +481,11 @@ func observe(ctx context.Context, observer Observer, target Target, label string
 		options.ResolvedIP = append(net.IP(nil), (*ip)...)
 	}
 	result, err := observer.Observe(observationCtx, target.URL, options)
+	// An observer may return a classified timeout with nil error. An expired
+	// run is not evidence that the endpoint failed on the current route.
+	if err == nil {
+		err = ctx.Err()
+	}
 	result.ExecutionContext = observatory.ExecutionContext{Mode: mode, StrategyID: strategyID}
 	return result, err
 }

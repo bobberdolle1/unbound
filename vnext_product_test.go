@@ -275,6 +275,34 @@ func TestAutoTuneVNextResultMappingPreservesStatuses(t *testing.T) {
 	}
 }
 
+func TestVNextCLIRejectsOperationalFailuresButNotCompletedRuns(t *testing.T) {
+	for _, status := range []autotunevnext.Status{autotunevnext.StatusLifecycleFailed, autotunevnext.StatusStateRestoreFailed, autotunevnext.StatusPreflightFailed, autotunevnext.StatusCancelled} {
+		if err := writeVNextResult(string(status), AutoTuneVNextResult{Status: string(status)}); err == nil || !strings.Contains(err.Error(), string(status)) {
+			t.Fatalf("CLI failed to report %s: %v", status, err)
+		}
+	}
+	for _, status := range []autotunevnext.Status{autotunevnext.StatusCompletedNoActionNeeded, autotunevnext.StatusCompletedNoVerifiedCandidate, autotunevnext.StatusCompletedSelected} {
+		if err := writeVNextResult(string(status), AutoTuneVNextResult{Status: string(status)}); err != nil {
+			t.Fatalf("CLI rejected a completed diagnostic: %v", err)
+		}
+	}
+}
+
+func TestCandidateFailureReportsPhaseWithoutRuntimeDetails(t *testing.T) {
+	result := autotunevnext.Result{
+		Status: autotunevnext.StatusLifecycleFailed,
+		Experiments: []autotunevnext.CandidateExperiment{{
+			Outcome:          autotunevnext.OutcomeLifecycleFailure,
+			RejectionReasons: []autotunevnext.Reason{{Code: "ACTIVATION_FAILED", Detail: "private runtime path"}},
+		}},
+	}
+	mapped := mapAutoTuneVNextResult(result, "https://target.test/")
+	data, err := json.Marshal(mapped)
+	if err != nil || len(mapped.LifecycleErrors) != 1 || mapped.LifecycleErrors[0].Code != "ACTIVATION_FAILED" || strings.Contains(string(data), "private runtime path") {
+		t.Fatalf("unexpected lifecycle report: %s (%v)", data, err)
+	}
+}
+
 func TestAutoTuneVNextResultSerializationIsRedactedAndStable(t *testing.T) {
 	result := autotunevnext.Result{
 		Status:        autotunevnext.StatusCompletedNoEligibleCandidates,

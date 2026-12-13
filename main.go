@@ -19,6 +19,7 @@ import (
 	"syscall"
 	"time"
 	"unbound/engine"
+	"unbound/engine/autotunevnext"
 	"unbound/engine/providers"
 
 	"github.com/wailsapp/wails/v2"
@@ -165,7 +166,9 @@ func main() {
 	}
 
 	if *cliMode || *autoTuneMode || *autoTuneVNextMode {
-		runHeadlessMode(*profileName, *autoTuneMode, *autoTuneVNextMode, *autoTuneVNextTarget, *servicePreset, *applyServiceStrategy, autoTuneVNextControls, *debugMode, *runDuration)
+		if err := runHeadlessMode(*profileName, *autoTuneMode, *autoTuneVNextMode, *autoTuneVNextTarget, *servicePreset, *applyServiceStrategy, autoTuneVNextControls, *debugMode, *runDuration); err != nil {
+			log.Fatal(err)
+		}
 		return
 	}
 	app := NewApp()
@@ -453,11 +456,12 @@ func validateServiceApply(vnext bool, preset, id string, duration time.Duration)
 	return nil
 }
 
-func runHeadlessMode(profileName string, runAutoTune, runAutoTuneVNext bool, autoTuneVNextTarget, servicePreset, applyServiceStrategy string, autoTuneVNextControls stringList, debugMode bool, runDuration time.Duration) {
+// Return failures to the caller so cleanup runs before the process exits.
+func runHeadlessMode(profileName string, runAutoTune, runAutoTuneVNext bool, autoTuneVNextTarget, servicePreset, applyServiceStrategy string, autoTuneVNextControls stringList, debugMode bool, runDuration time.Duration) error {
 	attachConsole()
 
 	if err := validateAutoTuneVNextCLIOptions(runAutoTune, runAutoTuneVNext, autoTuneVNextTarget, servicePreset); err != nil {
-		log.Fatal(err)
+		return err
 	}
 
 	fmt.Println("\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
@@ -470,13 +474,13 @@ func runHeadlessMode(profileName string, runAutoTune, runAutoTuneVNext bool, aut
 	if runtime.GOOS != "darwin" {
 		hasPriv, err := checkAdminPrivileges()
 		if err != nil {
-			log.Fatalf("Failed to check privileges: %v", err)
+			return fmt.Errorf("Failed to check privileges: %w", err)
 		}
 		if !hasPriv {
 			if runtime.GOOS == "windows" {
-				log.Fatal("Administrator privileges required. Run as administrator.")
+				return errors.New("Administrator privileges required. Run as administrator.")
 			}
-			log.Fatal("Root privileges required. Re-run with sudo.")
+			return errors.New("Root privileges required. Re-run with sudo.")
 		}
 	}
 
@@ -484,20 +488,20 @@ func runHeadlessMode(profileName string, runAutoTune, runAutoTuneVNext bool, aut
 	defer func() { _ = engine.CleanupExtractedAssets() }()
 	if runAutoTuneVNext {
 		svc := newProductVNextService(manager, assets)
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
 		if strings.TrimSpace(servicePreset) != "" {
 			if applyServiceStrategy != "" {
 				if _, exists, err := loadVNextManagedState(); err != nil || exists {
-					log.Fatal("temporary activation requires no saved single-host strategy")
+					return errors.New("temporary activation requires no saved single-host strategy")
 				}
 				if _, exists, err := loadVNextGraphState(); err != nil || exists {
-					log.Fatal("temporary activation requires no saved service strategy")
+					return errors.New("temporary activation requires no saved service strategy")
 				}
 			}
-			ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-			defer stop()
 			result, err := svc.RunServiceGraph(ctx, servicePreset, applyServiceStrategy, nil)
 			if err != nil {
-				log.Fatalf("AutoTune vNext service preset failed: %v", err)
+				return fmt.Errorf("AutoTune vNext service preset failed: %w", err)
 			}
 			if result.Applied {
 				timer := time.NewTimer(runDuration)
@@ -507,26 +511,20 @@ func runHeadlessMode(profileName string, runAutoTune, runAutoTuneVNext bool, aut
 				}
 				timer.Stop()
 				if err := svc.RevertServiceGraph(context.Background()); err != nil {
-					log.Fatalf("ServiceGraph restore failed: %v", err)
+					return fmt.Errorf("ServiceGraph restore failed: %w", err)
 				}
 				result.Applied = false
 				result.Summary = "Временная стратегия отключена, исходное состояние восстановлено."
 			}
-			if err := json.NewEncoder(os.Stdout).Encode(result); err != nil {
-				log.Fatalf("encode AutoTune vNext service graph result: %v", err)
-			}
-			return
+			return writeVNextResult(result.Status, result)
 		}
-		result := svc.Run(context.Background(), AutoTuneVNextRequest{Target: autoTuneVNextTarget, Controls: []string(autoTuneVNextControls)})
-		if err := json.NewEncoder(os.Stdout).Encode(result); err != nil {
-			log.Fatalf("encode AutoTune vNext result: %v", err)
-		}
-		return
+		result := svc.Run(ctx, AutoTuneVNextRequest{Target: autoTuneVNextTarget, Controls: []string(autoTuneVNextControls)})
+		return writeVNextResult(result.Status, result)
 	}
 
 	engineNames := manager.GetEngineNames()
 	if len(engineNames) == 0 {
-		log.Fatalf("No bypass engine is available on %s", runtime.GOOS)
+		return fmt.Errorf("No bypass engine is available on %s", runtime.GOOS)
 	}
 	engineName := engineNames[0]
 
@@ -534,7 +532,7 @@ func runHeadlessMode(profileName string, runAutoTune, runAutoTuneVNext bool, aut
 		fmt.Println("⚡ Running AutoTune benchmark in CLI mode...")
 		provider := providers.NewAutoTuneProvider(assets.BinDir, assets.LuaDir, assets.ListDir, assets.EngineSHA256)
 		if provider == nil {
-			log.Fatalf("No engine provider available for AutoTune on %s", runtime.GOOS)
+			return fmt.Errorf("No engine provider available for AutoTune on %s", runtime.GOOS)
 		}
 		allProfiles := engine.PrepareAutoTuneProfiles(provider, assets.LuaDir)
 		progressFn := func(step, total int, profile string, okCount, totalTargets int, msg string) {
@@ -563,13 +561,13 @@ func runHeadlessMode(profileName string, runAutoTune, runAutoTuneVNext bool, aut
 				"error":                    err.Error(),
 			})
 			fmt.Printf("AUTOTUNE_RESULT_JSON=%s\n", payload)
-			log.Fatalf("AutoTune failed: %v", err)
+			return fmt.Errorf("AutoTune failed: %w", err)
 		}
 		payload, _ := json.Marshal(result)
 		fmt.Printf("AUTOTUNE_RESULT_JSON=%s\n", payload)
 		if result.NoActionNeeded {
 			fmt.Println(result.Explanation)
-			return
+			return nil
 		}
 		fmt.Printf("✅ AutoTune completed! Best profile: %s (score: %d)\n", result.ProfileName, result.Score)
 		profileName = result.ProfileName
@@ -582,7 +580,7 @@ func runHeadlessMode(profileName string, runAutoTune, runAutoTuneVNext bool, aut
 	} else if profileName == "" {
 		profiles := manager.GetProfiles(engineName)
 		if len(profiles) == 0 {
-			log.Fatalf("Engine %q exposes no profiles", engineName)
+			return fmt.Errorf("Engine %q exposes no profiles", engineName)
 		}
 
 		fmt.Println("\nSelect a bypass profile to activate:")
@@ -600,16 +598,16 @@ func runHeadlessMode(profileName string, runAutoTune, runAutoTuneVNext bool, aut
 			fmt.Println("⚡ Starting AutoTune...")
 			provider := providers.NewAutoTuneProvider(assets.BinDir, assets.LuaDir, assets.ListDir, assets.EngineSHA256)
 			if provider == nil {
-				log.Fatalf("No engine provider available for AutoTune on %s", runtime.GOOS)
+				return fmt.Errorf("No engine provider available for AutoTune on %s", runtime.GOOS)
 			}
 			allProfiles := engine.PrepareAutoTuneProfiles(provider, assets.LuaDir)
 			result, err := engine.RunAutoTuneV2WithContext(context.Background(), provider, allProfiles)
 			if err != nil {
-				log.Fatalf("AutoTune failed: %v", err)
+				return fmt.Errorf("AutoTune failed: %w", err)
 			}
 			if result.NoActionNeeded {
 				fmt.Println(result.Explanation)
-				return
+				return nil
 			}
 			profileName = result.ProfileName
 		} else {
@@ -634,13 +632,13 @@ func runHeadlessMode(profileName string, runAutoTune, runAutoTuneVNext bool, aut
 
 	hasPriv, err := manager.CheckPrivileges()
 	if err != nil {
-		log.Fatalf("Failed to check privileges: %v", err)
+		return fmt.Errorf("Failed to check privileges: %w", err)
 	}
 	if !hasPriv {
 		if runtime.GOOS == "windows" {
-			log.Fatal("Administrator privileges required. Run as administrator.")
+			return errors.New("Administrator privileges required. Run as administrator.")
 		}
-		log.Fatal("Root privileges required. Re-run with sudo.")
+		return errors.New("Root privileges required. Re-run with sudo.")
 	}
 
 	sigChan := make(chan os.Signal, 1)
@@ -649,7 +647,7 @@ func runHeadlessMode(profileName string, runAutoTune, runAutoTuneVNext bool, aut
 
 	ctx := context.Background()
 	if err := manager.Start(ctx, engineName, profileName); err != nil {
-		log.Fatalf("Failed to start engine: %v", err)
+		return fmt.Errorf("Failed to start engine: %w", err)
 	}
 
 	fmt.Println("✓ Engine started successfully")
@@ -727,7 +725,7 @@ func runHeadlessMode(profileName string, runAutoTune, runAutoTuneVNext bool, aut
 	select {
 	case err := <-stopDone:
 		if err != nil {
-			log.Printf("Error stopping engine: %v", err)
+			return fmt.Errorf("Error stopping engine: %w", err)
 		}
 	case <-time.After(5 * time.Second):
 		log.Printf("Warning: engine stop timed out after 5 seconds, forcing exit")
@@ -735,7 +733,20 @@ func runHeadlessMode(profileName string, runAutoTune, runAutoTuneVNext bool, aut
 	}
 	fmt.Println("✓ Engine stopped")
 	fmt.Println("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
+	return nil
 }
+
+func writeVNextResult(status string, result any) error {
+	if err := json.NewEncoder(os.Stdout).Encode(result); err != nil {
+		return fmt.Errorf("encode AutoTune vNext result: %w", err)
+	}
+	switch autotunevnext.Status(status) {
+	case autotunevnext.StatusLifecycleFailed, autotunevnext.StatusStateRestoreFailed, autotunevnext.StatusPreflightFailed, autotunevnext.StatusCancelled:
+		return fmt.Errorf("AutoTune vNext: %s", status)
+	}
+	return nil
+}
+
 func autoTuneCount(result *engine.AutoTuneResult, get func(*engine.AutoTuneResult) int) int {
 	if result == nil {
 		return 0
@@ -867,15 +878,16 @@ func runControlCenterMenu(debugMode bool) {
 		fmt.Print("Выберите пункт меню (1-12): ")
 
 		var choice string
-		fmt.Scanln(&choice)
+		if _, err := fmt.Scanln(&choice); err != nil && choice == "" {
+			return
+		}
 		choice = strings.TrimSpace(choice)
 
 		switch choice {
-		case "1":
-			runHeadlessMode("", true, false, "", "", "", nil, debugMode, 0)
-			return
-		case "2":
-			runHeadlessMode("", false, false, "", "", "", nil, debugMode, 0)
+		case "1", "2":
+			if err := runHeadlessMode("", choice == "1", false, "", "", "", nil, debugMode, 0); err != nil {
+				log.Fatal(err)
+			}
 			return
 		case "3":
 			runTestProbe()
