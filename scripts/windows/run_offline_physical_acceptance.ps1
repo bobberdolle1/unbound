@@ -15,9 +15,14 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
+. (Join-Path $PSScriptRoot 'windows_bundle_check.ps1')
+if ($SmokeMode -eq 'Acceptance') {
+    $candidate = Assert-WindowsBundle $CandidateDirectory -QA -Commit $CandidateCommit
+} else {
 $candidatePath = Join-Path $CandidateDirectory 'CANDIDATE.json'
 if (-not (Test-Path $candidatePath -PathType Leaf)) { throw "Candidate manifest missing: $candidatePath" }
 $candidate = Get-Content $candidatePath -Raw | ConvertFrom-Json
+}
 if ([string]::IsNullOrWhiteSpace($candidate.version) -or [string]::IsNullOrWhiteSpace($candidate.candidate_commit)) { throw 'Candidate manifest has no release identity.' }
 if ($CandidateCommit -and $CandidateCommit -ne $candidate.candidate_commit) { throw 'Candidate commit does not match manifest.' }
 $CandidateCommit = $candidate.candidate_commit
@@ -121,7 +126,10 @@ function Get-DataPlaneState {
     $tunnel = @(Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.Name -like 'happ-*' } | Select-Object Name,Status,ifIndex)
     $tunnelIndices = @($tunnel | Select-Object -ExpandProperty ifIndex)
     $tunnelDefaultRoutes = @(Get-NetRoute -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { $_.DestinationPrefix -eq '0.0.0.0/0' -and $_.ifIndex -in $tunnelIndices } | Select-Object DestinationPrefix,InterfaceAlias,NextHop,RouteMetric,ifIndex)
-    [pscustomobject]@{ xrayOrSingBox = $processes; proxyEnabled = [bool]$proxy.ProxyEnable; proxyServer = $proxy.ProxyServer; happTunnel = $tunnel; happTunnelDefaultRoutes = $tunnelDefaultRoutes; clean = ($processes.Count -eq 0 -and -not [bool]$proxy.ProxyEnable -and $tunnelDefaultRoutes.Count -eq 0) }
+    $envProxy = @(Get-ChildItem Env: | Where-Object { $_.Name -in 'HTTP_PROXY','HTTPS_PROXY','ALL_PROXY' -and $_.Value } | Select-Object -ExpandProperty Name)
+    $hasPac = $null -ne $proxy.PSObject.Properties['AutoConfigURL'] -and [bool]$proxy.AutoConfigURL
+    $enabled = $null -ne $proxy.PSObject.Properties['ProxyEnable'] -and [bool]$proxy.ProxyEnable
+    [pscustomobject]@{ xrayOrSingBox = $processes; proxyEnabled = $enabled; proxyVariables = $envProxy; pac = $hasPac; happTunnel = $tunnel; happTunnelDefaultRoutes = $tunnelDefaultRoutes; clean = ($processes.Count -eq 0 -and -not $enabled -and -not $hasPac -and -not $envProxy.Count -and $tunnelDefaultRoutes.Count -eq 0) }
 }
 function Invoke-BoundedDiagnostic([string]$Name, [string]$Command, [int]$TimeoutSeconds = 15) {
     $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes("`$ErrorActionPreference = 'Stop'; & { $Command } | ConvertTo-Json -Depth 6 -Compress"))
@@ -160,20 +168,6 @@ function Invoke-WebProbes {
     }
 }
 
-function Test-AutoTuneTerminalResult([object]$Captured) {
-    if ($Captured.timedOut -or $Captured.exitCode -ne 0) { return [pscustomobject]@{ status='FAIL'; error='AUTOTUNE_PROCESS_EXIT' } }
-    if (-not (Test-Path $Captured.stdout -PathType Leaf)) { return [pscustomobject]@{ status='FAIL'; error='AUTOTUNE_TERMINAL_JSON_MISSING' } }
-    $records = @([regex]::Matches([IO.File]::ReadAllText($Captured.stdout, [Text.Encoding]::UTF8), '(?m)^AUTOTUNE_RESULT_JSON=(.+)\r?$'))
-    if ($records.Count -ne 1) { return [pscustomobject]@{ status='FAIL'; error='AUTOTUNE_TERMINAL_JSON_COUNT' } }
-    try { $report = $records[0].Groups[1].Value | ConvertFrom-Json -ErrorAction Stop } catch { return [pscustomobject]@{ status='FAIL'; error='AUTOTUNE_TERMINAL_JSON_MALFORMED' } }
-    foreach ($field in 'completed','cancelled','lifecycle_failures','profiles_total','profiles_attempted','profiles_completed','profiles_failed_to_start','winner','winner_score','baseline') {
-        if ($report.PSObject.Properties.Name -notcontains $field) { return [pscustomobject]@{ status='FAIL'; error="AUTOTUNE_TERMINAL_JSON_MISSING_$field" } }
-    }
-    if (-not $report.completed -or $report.cancelled -or $report.lifecycle_failures -ne 0) { return [pscustomobject]@{ status='FAIL'; error='AUTOTUNE_TERMINAL_JSON_FAILURE' } }
-    if ($report.profiles_total -lt $report.profiles_attempted -or $report.profiles_attempted -ne $report.profiles_completed -or $report.profiles_failed_to_start -ne 0 -or [string]::IsNullOrWhiteSpace($report.winner)) { return [pscustomobject]@{ status='FAIL'; error='AUTOTUNE_TERMINAL_JSON_INCOHERENT' } }
-    return [pscustomobject]@{ status='PASS'; error=$null; report=$report }
-}
-
 function Get-AcceptanceVerdict([object[]]$Stages) {
     $requiredStages = @('CLEAN_WINDOW','KERNEL','RECOMMENDED_FIELD','DOCTOR','CONCURRENT_START','AUTOTUNE','LAUNCHERS','CLEANUP')
     foreach ($stageName in $requiredStages) {
@@ -201,10 +195,10 @@ function Get-RecommendedStageResult([object]$Run) {
     if ($Run.exitCode -ne 0) {
         return [pscustomobject]@{ name='RECOMMENDED_FIELD'; status='FAIL'; error="PROCESS_EXIT_$($Run.exitCode)"; at=(Get-Date).ToString('o') }
     }
-    if (@($Run.probes | Where-Object { -not $_.ok }).Count -ne 0) {
+    if (@($Run.probes).Count -ne 4 -or @($Run.probes | Where-Object { -not $_.ok }).Count -ne 0) {
         return [pscustomobject]@{ name='RECOMMENDED_FIELD'; status='FAIL'; error='WEB_PROBE_FAILED'; at=(Get-Date).ToString('o') }
     }
-    if (@($Run.activeState.processes | Where-Object { $_.ProcessName -eq 'winws2' }).Count -ne 1) {
+    if (-not $Run.ownedAcrossProbes -or @($Run.activeState.processes | Where-Object { $_.ProcessName -eq 'winws2' }).Count -ne 1) {
         return [pscustomobject]@{ name='RECOMMENDED_FIELD'; status='FAIL'; error='WINWS2_OWNERSHIP_INVALID'; at=(Get-Date).ToString('o') }
     }
     return [pscustomobject]@{ name='RECOMMENDED_FIELD'; status='PASS'; error=$null; at=(Get-Date).ToString('o') }
@@ -274,7 +268,13 @@ function Invoke-RecommendedMatrix([string]$FilePath) {
     Start-Sleep -Seconds ([Math]::Min(10, $ProfileSeconds))
     Write-ProgressLine "  - Running web probes (Cloudflare, YouTube, Discord, Steam)..."
     $activeState = Get-NetworkSnapshot
-    $probes = @(Invoke-WebProbes)
+    $owners = @($activeState.processes | Where-Object { $_.ProcessName -eq 'winws2' })
+    $owned = -not $process.HasExited -and $owners.Count -eq 1 -and $owners[0].Id -in @(Get-ProcessTreeIds $process.Id)
+    $probes = @()
+    if ($owned) {
+        $probes = @(Invoke-WebProbes)
+        $owned = -not $process.HasExited -and $owners[0].Id -in @(Get-ProcessTreeIds $process.Id)
+    }
     foreach ($pr in $probes) {
         $pStatus = if ($pr.ok) { "OK ($($pr.httpStatus), $($pr.elapsedMs)ms)" } else { "FAIL ($($pr.error))" }
         Write-ProgressLine "    * $($pr.name): $pStatus"
@@ -288,7 +288,7 @@ function Invoke-RecommendedMatrix([string]$FilePath) {
         $process.WaitForExit()
         $exitCode = [int]$process.ExitCode
     }
-    [pscustomobject]@{ exitCode=$exitCode; timedOut=$timedOut; activeState=$activeState; probes=$probes; stdout=$stdout; stderr=$stderr }
+    [pscustomobject]@{ exitCode=$exitCode; timedOut=$timedOut; activeState=$activeState; ownedAcrossProbes=$owned; probes=$probes; stdout=$stdout; stderr=$stderr }
 }
 function Invoke-ProfileOwnershipSmoke([string]$FilePath, [int]$DurationSeconds) {
     $catalog = Invoke-Captured 'profile-catalog' $FilePath @('--list-profiles','--json') 30
@@ -306,10 +306,14 @@ function Invoke-ProfileOwnershipSmoke([string]$FilePath, [int]$DurationSeconds) 
     $maxConcurrentWinws2 = 0
     $startConflicts = 0
     $runningEmptyProfile = 0
-    $totalProfiles = @(foreach ($eng in $profileSets.PSObject.Properties) { foreach ($p in @($eng.Value)) { $p } }).Count
+    $totalProfiles = @(foreach ($eng in $profileSets.PSObject.Properties) { foreach ($p in @($eng.Value)) { if ($p -ne 'Custom Profile') { $p } } }).Count
     $profileIndex = 0
     foreach ($engine in $profileSets.PSObject.Properties) {
         foreach ($profile in @($engine.Value)) {
+            if ($profile -eq 'Custom Profile') {
+                Write-ProgressLine 'Skipping Custom Profile: user Lua is outside elevated acceptance.'
+                continue
+            }
             $profileIndex++
             Write-ProgressLine "  [$profileIndex/$totalProfiles] Testing profile: $profile"
             $stdout = Join-Path $bundle "ownership-$([Guid]::NewGuid().ToString('N')).stdout.log"
@@ -347,6 +351,7 @@ function Invoke-ProfileOwnershipSmoke([string]$FilePath, [int]$DurationSeconds) 
     return [pscustomobject]@{ status=$status; error=$error; records=$records; maxConcurrentWinws2=$maxConcurrentWinws2; startConflicts=$startConflicts; runningEmptyProfile=$runningEmptyProfile; finalWinws2=$finalWinws2 }
 }
 
+$previousAppData = $env:APPDATA
 $results = [ordered]@{ version=$candidateVersion; mode=$SmokeMode; startedAt=(Get-Date).ToString('o'); candidateDirectory=$CandidateDirectory; candidateCommit=$CandidateCommit; archivePath=$ArchivePath; stages=@(); execution_state='RUNNING'; acceptance_verdict='INVALID' }
 try {
     if ($SmokeMode -in 'Acceptance', 'StatusWindow') {
@@ -368,22 +373,22 @@ function Invoke-LauncherSmoke([string]$LauncherPath) {
     $process = Register-HarnessProcess (Start-Process -FilePath $env:ComSpec -ArgumentList '/d','/c',$command -PassThru -RedirectStandardOutput $stdout -RedirectStandardError $stderr)
     Start-Sleep -Seconds 8
     $engineStarted = @(Get-ProcessTreeIds $process.Id | ForEach-Object { Get-Process -Id $_ -ErrorAction SilentlyContinue } | Where-Object { $_.ProcessName -in 'Unbound','winws2' } | Select-Object ProcessName,Id)
+    $started = $engineStarted.Count -gt 0
+    if (-not $started -and (Split-Path $LauncherPath -Leaf) -eq 'general_autotune.cmd' -and $process.HasExited) {
+        $started = -not (Test-AutoTuneTerminalResult ([pscustomobject]@{ timedOut=$false; exitCode=$process.ExitCode; stdout=$stdout }))
+    }
     Stop-HarnessProcessTree $process
     $process.WaitForExit(10000) | Out-Null
-    [pscustomobject]@{ name=(Split-Path $LauncherPath -Leaf); started=($engineStarted.Count -gt 0); launcherExitCode=if ($process.HasExited) {$process.ExitCode} else {$null}; stdout=$stdout; stderr=$stderr }
+    [pscustomobject]@{ name=(Split-Path $LauncherPath -Leaf); started=$started; launcherExitCode=if ($process.HasExited) {$process.ExitCode} else {$null}; stdout=$stdout; stderr=$stderr }
 }
 
     if (-not $admin) { throw 'Run this harness elevated. It never changes Happ, routes, DNS, or proxy settings.' }
     $exe = Join-Path $CandidateDirectory 'Unbound.exe'
-    if (-not (Test-Path $exe -PathType Leaf)) { throw "Candidate executable missing: $exe" }
-    $hashes = Join-Path $CandidateDirectory 'BUNDLE_SHA256SUMS.txt'
-    if (-not (Test-Path $hashes -PathType Leaf)) { throw "Bundle manifest missing: $hashes" }
-    $hashFailures = @()
-    foreach ($line in Get-Content $hashes) { if ($line -match '^([0-9a-fA-F]{64})\s\s(.+)$') { $file = Join-Path $CandidateDirectory $matches[2]; if (-not (Test-Path $file) -or (Get-FileHash $file -Algorithm SHA256).Hash -ne $matches[1]) { $hashFailures += $matches[2] } } }
-    if ($hashFailures) { throw "Bundle hash verification failed: $($hashFailures -join ', ')" }
+    $env:APPDATA = Join-Path $bundle 'appdata'
+    Assert-WindowsExecutable $CandidateDirectory $candidate
     $results.bundleHashVerification = 'PASS'
-    $results.executableSha256 = (Get-FileHash $exe -Algorithm SHA256).Hash
-    $results.executableVersion = (& $exe --version | Out-String).Trim()
+    $results.executableSha256 = $candidate.exe_sha256
+    $results.executableVersion = $candidate.version
     $results.archiveSha256 = if ($ArchivePath -and (Test-Path $ArchivePath -PathType Leaf)) { (Get-FileHash $ArchivePath -Algorithm SHA256).Hash } else { $null }
     $results.preCleanSnapshot = Get-NetworkSnapshot
     $results.stages += [pscustomobject]@{ name='PREPARED'; status='PASS'; at=(Get-Date).ToString('o') }
@@ -435,9 +440,9 @@ function Invoke-LauncherSmoke([string]$LauncherPath) {
     Write-ProgressLine 'DOCTOR PASSED'
     Write-ProgressLine '[5/6] Running AutoTune benchmark...'
     $results.autoTune = Invoke-Captured 'autotune' $exe @('--cli','--autotune',"--run-duration=$($ProfileSeconds)s") $AutoTuneSeconds
-    $autoTuneStage = Test-AutoTuneTerminalResult $results.autoTune
-    $results.stages += [pscustomobject]@{ name='AUTOTUNE'; status=$autoTuneStage.status; error=$autoTuneStage.error; at=(Get-Date).ToString('o') }
-    if ($autoTuneStage.status -ne 'PASS') { throw "AutoTune acceptance failed closed: $($autoTuneStage.error)" }
+    $autoError = Test-AutoTuneTerminalResult $results.autoTune
+    $results.stages += [pscustomobject]@{ name='AUTOTUNE'; status=if ($autoError) {'FAIL'} else {'PASS'}; error=$autoError; at=(Get-Date).ToString('o') }
+    if ($autoError) { throw "AutoTune acceptance failed closed: $autoError" }
     Write-ProgressLine 'AUTOTUNE PASSED'
     Save-Results
     Write-ProgressLine '[6/6] Running Launchers smoke...'
@@ -462,6 +467,7 @@ function Invoke-LauncherSmoke([string]$LauncherPath) {
     $results.failure = [ordered]@{ stage = if ($SmokeMode -eq 'ForcedFailure') { 'FORCED_SMOKE' } else { 'HARNESS' }; error = $_.Exception.Message }
     Write-ProgressLine "FAILED: $($_.Exception.Message)"
 } finally {
+    $env:APPDATA = $previousAppData
     foreach ($process in $trackedProcesses) {
         Stop-HarnessProcessTree $process
         $process.WaitForExit(10000) | Out-Null
@@ -481,9 +487,11 @@ function Invoke-LauncherSmoke([string]$LauncherPath) {
     if ($results.execution_state -eq 'COMPLETE') {
         $results.acceptance_verdict = Get-AcceptanceVerdict $results.stages
     }
-    $failedStage = @($results.stages | Where-Object { $_.status -ne 'PASS' } | Select-Object -First 1).name
+    $failedStage = $results.stages | Where-Object { $_.status -ne 'PASS' } | Select-Object -First 1 -ExpandProperty name
+    if (-not $failedStage) { $failedStage = 'HARNESS' }
     $finalHeadline = if ($results.acceptance_verdict -eq 'PASS') { 'ACCEPTANCE PASSED' } else { 'ACCEPTANCE FAILED' }
-    $finalDetail = if ($results.acceptance_verdict -eq 'PASS') { "CLEANUP COMPLETE`nSAFE TO RE-ENABLE HAPP" } else { "Failed stage: $failedStage`nCLEANUP COMPLETE`nSAFE TO RE-ENABLE HAPP" }
+    $finalDetail = if ($cleanupStatus -eq 'PASS') { "CLEANUP COMPLETE`nSAFE TO RE-ENABLE HAPP" } else { 'CLEANUP FAILED: inspect remaining processes.' }
+    if ($results.acceptance_verdict -ne 'PASS') { $finalDetail = "Failed stage: $failedStage`n$finalDetail" }
     Save-AcceptanceStatus $finalHeadline $finalDetail $true
     $results.finishedAt = (Get-Date).ToString('o')
     Save-Results

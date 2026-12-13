@@ -40,11 +40,14 @@ Require ($identity.commit -eq $ExpectedCommit) 'release binary commit mismatch'
 Require ($identity.dirty -eq $false) 'release binary is marked dirty'
 Require ($identity.channel -eq 'release') 'release binary channel mismatch'
 Require ($identity.os -eq 'windows') 'release binary platform mismatch'
+Require ($identity.arch -eq 'amd64') 'release binary architecture mismatch'
 
 & ./scripts/build/package_windows_release.ps1 -Version $Version
 if ($LASTEXITCODE -ne 0) { throw "Windows packaging failed with exit code $LASTEXITCODE" }
-$archive = (Resolve-Path "release/unbound-v$Version-windows-amd64.zip").Path
+$archive = (Resolve-Path -LiteralPath "release/unbound-v$Version-windows-amd64.zip").Path
+$qaArchive = (Resolve-Path -LiteralPath "release/unbound-v$Version-windows-amd64-qa.zip").Path
 $env:UNBOUND_WINDOWS_ARCHIVE = $archive
+$env:UNBOUND_WINDOWS_QA_ARCHIVE = $qaArchive
 go test ./tests -run '^TestWindowsPackagingArchive' -count=1
 if ($LASTEXITCODE -ne 0) { throw "Windows package tests failed with exit code $LASTEXITCODE" }
 
@@ -57,7 +60,12 @@ $evidence = [ordered]@{
     built_at = (Get-Date).ToUniversalTime().ToString('o')
     build_host_role = 'windows-release-host'
     sha256 = (Get-FileHash $archive -Algorithm SHA256).Hash.ToLower()
+    exe_sha256 = (Get-FileHash -LiteralPath $binary -Algorithm SHA256).Hash.ToLowerInvariant()
+    qa = [ordered]@{
+        artifact = (Split-Path $qaArchive -Leaf)
+        sha256 = (Get-FileHash -LiteralPath $qaArchive -Algorithm SHA256).Hash.ToLowerInvariant()
+    }
     identity = $identity
 } | ConvertTo-Json -Depth 5
 $evidence | Set-Content (Join-Path $ProjectRoot 'release\windows-release-evidence.json') -Encoding utf8
-Write-Output "WINDOWS_LOCAL_RELEASE=PASS artifact=$archive"
+Write-Output "WINDOWS_LOCAL_RELEASE=PASS artifact=$archive qa_local_only=$qaArchive"

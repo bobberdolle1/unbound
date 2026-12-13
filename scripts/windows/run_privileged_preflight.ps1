@@ -83,24 +83,12 @@ function Get-ProcessTreeIds([int]$RootProcessId) {
 }
 
 function Stop-TrackedProcessTree([Diagnostics.Process]$Process) {
+    if ($Process.HasExited) { return }
     foreach ($id in @(Get-ProcessTreeIds $Process.Id | Sort-Object -Descending)) {
         Stop-Process -Id $id -Force -ErrorAction SilentlyContinue
     }
     Stop-Process -Id $Process.Id -Force -ErrorAction SilentlyContinue
     $Process.WaitForExit(10000) | Out-Null
-}
-
-function Test-AutoTuneTerminalResult([pscustomobject]$Capture, [switch]$AllowNoWinner) {
-    if ($Capture.timedOut) { return 'PROCESS_TIMEOUT' }
-    if (-not (Test-Path $Capture.stdout -PathType Leaf)) { return 'AUTOTUNE_RESULT_MISSING' }
-    $records = @([regex]::Matches((Get-Content $Capture.stdout -Raw), '(?m)^AUTOTUNE_RESULT_JSON=(.+)\r?$'))
-    if ($records.Count -ne 1) { return 'AUTOTUNE_RESULT_COUNT_INVALID' }
-    try { $result = $records[0].Groups[1].Value | ConvertFrom-Json -ErrorAction Stop } catch { return 'AUTOTUNE_RESULT_MALFORMED' }
-    if ($AllowNoWinner -and $Capture.exitCode -eq 1 -and -not $result.cancelled -and $result.lifecycle_failures -eq 0 -and $result.error_category -eq 'AUTOTUNE_INTERNAL_FAILURE' -and $result.error -eq 'no profile improved connectivity without regressions') { return $null }
-    if ($Capture.exitCode -ne 0) { return "PROCESS_EXIT_$($Capture.exitCode)" }
-    if (-not $result.completed -or $result.cancelled -or $result.lifecycle_failures -ne 0) { return 'AUTOTUNE_RESULT_FAILED' }
-    if ($result.profiles_attempted -ne $result.profiles_total -or $result.profiles_completed -ne $result.profiles_total -or $result.profiles_failed_to_start -ne 0) { return 'AUTOTUNE_RESULT_INCOMPLETE' }
-    return $null
 }
 
 function Invoke-LauncherSmoke([string]$LauncherPath) {
@@ -111,6 +99,9 @@ function Invoke-LauncherSmoke([string]$LauncherPath) {
     try {
         Start-Sleep -Seconds 8
         $started = @(Get-ProcessTreeIds $process.Id | ForEach-Object { Get-Process -Id $_ -ErrorAction SilentlyContinue } | Where-Object { $_.ProcessName -in 'Unbound','winws2' }).Count -gt 0
+        if (-not $started -and $name -eq 'general_autotune.cmd' -and $process.HasExited) {
+            $started = -not (Test-AutoTuneTerminalResult ([pscustomobject]@{ timedOut=$false; exitCode=$process.ExitCode; stdout=$stdout }))
+        }
         return [pscustomobject]@{ name=$name; started=$started; stdout=$stdout; stderr=$stderr }
     } finally {
         Stop-TrackedProcessTree $process
@@ -119,8 +110,13 @@ function Invoke-LauncherSmoke([string]$LauncherPath) {
 
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 if (-not $isAdmin) { throw 'ELEVATION_REQUIRED' }
-if (-not (Test-Path $exe -PathType Leaf)) { throw "Missing candidate executable: $exe" }
-$candidateExeSha256 = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLower()
+. (Join-Path $PSScriptRoot 'windows_bundle_check.ps1')
+$candidate = Assert-WindowsBundle $CandidateDirectory -QA -Commit $CandidateCommit
+$candidateExeSha256 = $candidate.exe_sha256
+$previousAppData = $env:APPDATA
+try {
+$env:APPDATA = Join-Path $bundle 'appdata'
+Assert-WindowsExecutable $CandidateDirectory $candidate
 $readyPath = Join-Path $bundle 'elevated-ready.json'
 $readyTempPath = Join-Path $bundle ".elevated-ready-$PID.tmp"
 [ordered]@{
@@ -132,16 +128,7 @@ $readyTempPath = Join-Path $bundle ".elevated-ready-$PID.tmp"
 } | ConvertTo-Json | Set-Content -Path $readyTempPath -Encoding utf8
 Move-Item -Path $readyTempPath -Destination $readyPath -Force
 
-$manifest = Join-Path $CandidateDirectory 'BUNDLE_SHA256SUMS.txt'
-if (-not (Test-Path $manifest -PathType Leaf)) { throw 'Missing candidate manifest.' }
-foreach ($line in Get-Content $manifest) {
-    if ($line -match '^([0-9a-fA-F]{64})\s\s(.+)$') {
-        $file = Join-Path $CandidateDirectory $matches[2]
-        if (-not (Test-Path $file) -or (Get-FileHash $file -Algorithm SHA256).Hash -ne $matches[1]) { throw "Manifest mismatch: $($matches[2])" }
-    }
-}
-
-$result = [ordered]@{ candidateCommit=$CandidateCommit; archivePath=$ArchivePath; executableVersion=(& $exe --version | Out-String).Trim(); startedAt=(Get-Date).ToString('o'); stages=@(); profiles=@() }
+$result = [ordered]@{ candidateCommit=$CandidateCommit; archivePath=$ArchivePath; executableVersion=$candidate.version; startedAt=(Get-Date).ToString('o'); stages=@(); profiles=@() }
 $kernel = @(Invoke-Captured 'kernel' @('--acceptance-test') 90 | Select-Object -Last 1)[0]
 $result.kernel = $kernel
 $kernel | ConvertTo-Json -Depth 4 | Set-Content -Path (Join-Path $bundle 'kernel.capture.json') -Encoding utf8
@@ -177,6 +164,7 @@ foreach ($engine in $profileSets.PSObject.Properties) {
             $process.WaitForExit()
             $exitCode = [int]$process.ExitCode
         } else {
+            Stop-TrackedProcessTree $process
             $exitCode = $null
         }
         $aliveAfterStop = if ($owned.Count -eq 1) { $null -ne (Get-Process -Id $owned[0] -ErrorAction SilentlyContinue) } else { $true }
@@ -217,3 +205,6 @@ $result.stages += [pscustomobject]@{ name='LAUNCHERS'; status='PASS' }
 $result.finishedAt = (Get-Date).ToString('o')
 $result | ConvertTo-Json -Depth 8 | Set-Content (Join-Path $bundle 'result.json') -Encoding utf8
 Write-Output "PRIVILEGED_PREFLIGHT_PASS bundle=$bundle"
+} finally {
+    $env:APPDATA = $previousAppData
+}

@@ -1,6 +1,7 @@
 #Requires -Version 5.1
 
 $workerPath = Join-Path $PSScriptRoot 'run_offline_physical_acceptance.ps1'
+. (Join-Path $PSScriptRoot 'windows_bundle_check.ps1')
 
 function Import-HarnessFunctions([string[]]$Names) {
     $tokens = $null
@@ -17,7 +18,7 @@ function Import-HarnessFunctions([string[]]$Names) {
 
 Describe 'offline physical acceptance harness helpers' {
     BeforeAll {
-        Import-HarnessFunctions @('Save-Results', 'Get-ProcessTreeIds', 'Stop-HarnessProcessTree', 'Register-HarnessProcess', 'Invoke-Captured', 'Test-AutoTuneTerminalResult', 'Get-CapturedStageResult')
+        Import-HarnessFunctions @('Save-Results', 'Get-ProcessTreeIds', 'Stop-HarnessProcessTree', 'Register-HarnessProcess', 'Invoke-Captured', 'Get-RecommendedStageResult', 'Get-CapturedStageResult')
     }
 
     It 'persists the latest complete JSON result without leaving a temporary file' {
@@ -36,7 +37,7 @@ Describe 'offline physical acceptance harness helpers' {
     }
 
     It 'stops only the tracked process tree' {
-        $process = Start-Process cmd.exe -ArgumentList '/d','/c','ping -n 30 127.0.0.1 > nul' -PassThru
+        $process = Start-Process cmd.exe -ArgumentList '/d','/c','powershell.exe -NoProfile -Command Start-Sleep 30' -PassThru
         try {
             Start-Sleep -Milliseconds 300
             @(Get-ProcessTreeIds $process.Id).Count | Should BeGreaterThan 0
@@ -53,6 +54,8 @@ Describe 'offline physical acceptance harness helpers' {
         $valid = '{"completed":true,"cancelled":false,"lifecycle_failures":0,"profiles_total":2,"profiles_attempted":2,"profiles_completed":2,"profiles_failed_to_start":0,"winner":"Recommended","winner_score":1,"baseline":{}}'
         $cases = @(
             @{ name='valid'; text="AUTOTUNE_RESULT_JSON=$valid`n"; expected='PASS' },
+            @{ name='already-open'; text='AUTOTUNE_RESULT_JSON={"completed":true,"cancelled":false,"lifecycle_failures":0,"profiles_total":2,"profiles_attempted":0,"profiles_completed":0,"profiles_failed_to_start":0,"winner":"","winner_score":0,"no_action_needed":true,"baseline_available":1,"baseline":{"A":{"OK":true}}}'; expected='PASS' },
+            @{ name='false-open'; text='AUTOTUNE_RESULT_JSON={"completed":true,"cancelled":false,"lifecycle_failures":0,"profiles_total":2,"profiles_attempted":0,"profiles_completed":0,"profiles_failed_to_start":0,"winner":"","winner_score":0,"no_action_needed":true,"baseline_available":1,"baseline":{"A":{"OK":false}}}'; expected='FAIL' },
             @{ name='missing'; text='ordinary output'; expected='FAIL' },
             @{ name='malformed'; text='AUTOTUNE_RESULT_JSON={'; expected='FAIL' },
             @{ name='duplicate'; text="AUTOTUNE_RESULT_JSON=$valid`nAUTOTUNE_RESULT_JSON=$valid`n"; expected='FAIL' },
@@ -63,8 +66,17 @@ Describe 'offline physical acceptance harness helpers' {
             $stdout = Join-Path $TestDrive "$($case.name).stdout.log"
             [IO.File]::WriteAllText($stdout, $case.text, [Text.Encoding]::UTF8)
             $result = Test-AutoTuneTerminalResult ([pscustomobject]@{ timedOut=$false; exitCode=0; stdout=$stdout })
-            $result.status | Should Be $case.expected
+            if ($case.expected -eq 'PASS') { $result | Should Be $null } else { $result | Should Not Be $null }
         }
+    }
+
+    It 'requires all four probes and the same owned engine across the measurement' {
+        $run = [pscustomobject]@{ timedOut=$false; exitCode=0; probes=@(); ownedAcrossProbes=$true; activeState=@{processes=@(@{ProcessName='winws2'})} }
+        (Get-RecommendedStageResult $run).status | Should Be 'FAIL'
+        $run.probes = @(1..4 | ForEach-Object { @{ok=$true} })
+        (Get-RecommendedStageResult $run).status | Should Be 'PASS'
+        $run.ownedAcrossProbes = $false
+        (Get-RecommendedStageResult $run).status | Should Be 'FAIL'
     }
 
     It 'captures a completed process exit code without a stale process state' {

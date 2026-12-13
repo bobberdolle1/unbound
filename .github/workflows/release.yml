@@ -163,19 +163,22 @@ jobs:
             throw "Windows profile catalog is empty"
           }
 
-      - name: Package and inspect archive
+      - name: Package and inspect public and local QA archives
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           & scripts/build/package_windows_release.ps1 -Version $env:VERSION
-          $archive = "release/unbound-v${env:VERSION}-windows-amd64.zip"
-          $env:UNBOUND_WINDOWS_ARCHIVE = (Resolve-Path $archive)
-          go test ./tests -run TestWindowsPackagingArchive -count=1
+          $base = "release/unbound-v${env:VERSION}-windows-amd64"
+          $env:UNBOUND_BUILD_COMMIT = $env:BUILD_COMMIT
+          $env:UNBOUND_WINDOWS_ARCHIVE = (Resolve-Path -LiteralPath "$base.zip").Path
+          $env:UNBOUND_WINDOWS_QA_ARCHIVE = (Resolve-Path -LiteralPath "$base-qa.zip").Path
+          go test ./tests -run '^TestWindowsPackagingArchive' -count=1
 
       - uses: actions/upload-artifact@v4
         with:
           name: unbound-windows
-          path: release/*.zip
+          path: release/unbound-v${{ env.VERSION }}-windows-amd64.zip
+          if-no-files-found: error
           retention-days: 30
 
   # ───────────────────────────────────────────────────────────────────────────
@@ -208,14 +211,14 @@ jobs:
         run: go install github.com/wailsapp/wails/v2/cmd/wails@v2.13.0
 
       - name: Build, package, and smoke-test
-        run: ./scripts/build/build_macos_release.sh "$VERSION"
+        run: bash ./scripts/build/build_macos_release.sh "$VERSION"
       - uses: actions/upload-artifact@v4
         with:
           name: unbound-macos
           path: |
-            release/*.zip
-            release/*.dmg
-            release/*.pkg
+            release/unbound-v${{ env.VERSION }}-macos-universal.zip
+            release/unbound-v${{ env.VERSION }}-macos-universal.dmg
+            release/unbound-v${{ env.VERSION }}-macOS-Installer.pkg
             release/SHA256SUMS.txt
           retention-days: 30
   # ───────────────────────────────────────────────────────────────────────────
@@ -272,13 +275,20 @@ jobs:
           path: artifacts/
 
       - name: Generate release checksums
+        env:
+          VERSION: ${{ needs.resolve-version.outputs.version }}
         run: |
           set -euo pipefail
-          find artifacts -type f \( -name '*.zip' -o -name '*.tar.gz' -o -name '*.dmg' -o -name '*.pkg' \) -print0 \
-            | sort -z \
-            | xargs -0 sha256sum \
-            | sed 's#  artifacts/[^/]*/#  #' > artifacts/SHA256SUMS.txt
-          test -s artifacts/SHA256SUMS.txt
+          # Never publish the adjacent QA archive or a leftover from another build.
+          files=(
+            "artifacts/unbound-linux-amd64/unbound-v${VERSION}-linux-amd64.tar.gz"
+            "artifacts/unbound-macos/unbound-v${VERSION}-macOS-Installer.pkg"
+            "artifacts/unbound-macos/unbound-v${VERSION}-macos-universal.dmg"
+            "artifacts/unbound-macos/unbound-v${VERSION}-macos-universal.zip"
+            "artifacts/unbound-windows/unbound-v${VERSION}-windows-amd64.zip"
+          )
+          sha256sum "${files[@]}" | sed 's#  artifacts/[^/]*/#  #' > artifacts/SHA256SUMS.txt
+          printf '%s\n' "${files[@]}" > artifacts/release-files.txt
 
       - name: Refuse release asset replacement
         env:
@@ -333,7 +343,7 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          mapfile -d '' files < <(find artifacts -type f \( -name '*.zip' -o -name '*.tar.gz' -o -name '*.dmg' -o -name '*.pkg' \) -print0)
+          mapfile -t files < artifacts/release-files.txt
           files+=(artifacts/SHA256SUMS.txt)
           test "${#files[@]}" -gt 1
           gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" "${files[@]}"

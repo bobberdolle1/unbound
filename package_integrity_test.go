@@ -29,6 +29,7 @@ func TestVerifyBundleRootRejectsTamperedOrMissingPayload(t *testing.T) {
 	if err := verifyBundleRoot(root); err == nil {
 		t.Fatal("tampered nfqws2 was accepted")
 	}
+	writeBundleFile(t, root, "runtime/core_bin/linux/amd64/nfqws2", "engine")
 	if err := os.Remove(filepath.Join(root, "unbound")); err != nil {
 		t.Fatal(err)
 	}
@@ -47,6 +48,34 @@ func TestVerifyBundleRootRejectsUnexpectedAndUnsafePayloads(t *testing.T) {
 	}
 	if _, err := safeBundlePath("../nfqws2"); err == nil {
 		t.Fatal("traversal manifest path was accepted")
+	}
+}
+
+func TestVerifyBundleRootRejectsIncompleteDistribution(t *testing.T) {
+	root := t.TempDir()
+	writeBundleFile(t, root, "unbound", "binary")
+	if err := verifyDistribution(root); err != nil {
+		t.Fatalf("standalone binary: %v", err)
+	}
+	writeBundleFile(t, root, "CANDIDATE.json", "{}")
+	if err := verifyDistribution(root); err == nil {
+		t.Fatal("packaged build accepted without manifest")
+	}
+	const manifest = "BUNDLE_SHA256SUMS.txt"
+	for _, bad := range []string{"", "dir/../unbound", "./unbound", "C:unbound", "file:stream", "a\x00b"} {
+		if _, err := safeBundlePath(bad); err == nil {
+			t.Fatalf("accepted unsafe path %q", bad)
+		}
+	}
+	for _, bad := range []string{"", "nonsense\n"} {
+		writeBundleFile(t, root, manifest, bad)
+		if err := verifyDistribution(root); err == nil {
+			t.Fatalf("accepted invalid manifest %q", bad)
+		}
+	}
+	writeBundleManifest(t, root, []string{"unbound", "unbound", "CANDIDATE.json"})
+	if err := verifyDistribution(root); err == nil {
+		t.Fatal("accepted duplicate entry")
 	}
 }
 

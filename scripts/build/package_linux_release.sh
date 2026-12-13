@@ -63,7 +63,7 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -buildvcs=false \
 chmod 0755 "$STAGE/unbound"
 
 cp "$ROOT/README.md" "$ROOT/CHANGELOG.md" "$ROOT/LICENSE" "$STAGE/"
-cp "$ROOT/engine/third_party/ZAPRET2_LICENSE.txt" "$ROOT/engine/third_party/ZAPRET_LICENSE.txt" "$STAGE/"
+cp "$ROOT/engine/third_party/ZAPRET2_LICENSE.txt" "$ROOT/engine/third_party/ZAPRET_LICENSE.txt" "$ROOT/engine/third_party/GOLUA_LICENSE.txt" "$STAGE/"
 cp "$ROOT/engine/ENGINE_PROVENANCE.json" "$ROOT/engine/ENGINE_ASSETS.sha256" "$STAGE/"
 cp -a "$ROOT/engine/core_bin/." "$STAGE/runtime/core_bin/"
 # Generic payloads are shared with Linux strategies; platform drivers are not.

@@ -2,12 +2,26 @@
 # Usage: powershell -ExecutionPolicy Bypass -File .\scripts\windows\validate-network-without-vpn.ps1
 
 param(
-    [string]$ExePath = "F:\Projects\Unbound\build\bin\Unbound.exe",
-    [string]$ReportPath = "F:\Projects\Unbound\build\windows-network-validation-report.json",
+    [string]$ExePath,
+    [string]$ReportPath = (Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'windows-network-validation-report.json'),
     [string]$ProfileName = "Recommended (hostfakesplit)"
 )
 
-$ErrorActionPreference = "Continue"
+$candidatePath = Join-Path $PSScriptRoot 'CANDIDATE.json'
+$packaged = Test-Path -LiteralPath $candidatePath -PathType Leaf
+if (-not $ExePath) {
+    $ExePath = if ($packaged) { Join-Path $PSScriptRoot 'Unbound.exe' } else { Join-Path $PSScriptRoot '..\..\build\bin\Unbound.exe' }
+}
+if (-not (Test-Path -LiteralPath $ExePath -PathType Leaf)) { throw "Missing validation binary: $ExePath" }
+
+$ErrorActionPreference = "Stop"
+if ($packaged) {
+    . (Join-Path $PSScriptRoot 'windows_bundle_check.ps1')
+    $candidate = Assert-WindowsBundle $PSScriptRoot -QA
+    if ((Resolve-Path -LiteralPath $ExePath).Path -ne (Join-Path $PSScriptRoot 'Unbound.exe')) { throw 'QA executable override is not permitted.' }
+    Assert-WindowsExecutable $PSScriptRoot $candidate
+}
+if ($ProfileName -eq 'Custom Profile' -or $ProfileName -match '["\r\n]') { throw 'Select a built-in profile for elevated validation.' }
 
 $Targets = @(
     @{ Name = "YouTube"; URL = "https://www.youtube.com" },
@@ -25,7 +39,6 @@ function Probe-Targets {
         $statusCode = 0
         $errMessage = ""
         try {
-            Clear-DnsClientCache -ErrorAction SilentlyContinue | Out-Null
             $req = [System.Net.HttpWebRequest]::Create($target.URL)
             $req.Timeout = 4000
             $req.ReadWriteTimeout = 4000
@@ -83,63 +96,34 @@ Write-Host "Report:   $ReportPath"
 Write-Host "==========================================================" -ForegroundColor Cyan
 
 $ReportData = [ordered]@{
-    Version   = "0.3.0-rc.3"
+    Version   = if ($packaged) { (Get-Content -LiteralPath $candidatePath -Raw | ConvertFrom-Json).version } else { (Get-Content -LiteralPath (Join-Path $PSScriptRoot '..\..\wails.json') -Raw | ConvertFrom-Json).info.productVersion }
     StartTime = (Get-Date).ToString("o")
     Phases    = @{}
 }
 
-# PHASE A: Xray ON, UNBOUND OFF (Control Reference Point)
-Write-Host "`n[PHASE A] Measuring Reference Point (Xray ON, UNBOUND OFF)..." -ForegroundColor Yellow
-$ReportData.Phases["PhaseA_XrayON_UnboundOFF"] = [ordered]@{
-    Description = "Control reference with Xray VPN active"
-    SystemState = Get-SystemState
-    Probes      = Probe-Targets
+function Measure-WithoutEngine([string]$Label) {
+    $state = Get-SystemState
+    if ($state.WinwsActive -or $state.UnboundActive) { throw 'Existing engine or application detected. No process was stopped.' }
+    return [ordered]@{ Description=$Label; SystemState=$state; Probes=Probe-Targets }
 }
 
-Write-Host "`n----------------------------------------------------------" -ForegroundColor Red
-Write-Host " ⚠️  ACTION REQUIRED: PLEASE TURN OFF XRAY VPN NOW!" -ForegroundColor Red
-Write-Host " ⚠️  Disconnect Xray / v2rayN / v2rayA before proceeding." -ForegroundColor Red
-Write-Host "----------------------------------------------------------" -ForegroundColor Red
-Read-Host "Press ENTER after Xray VPN is completely DISCONNECTED"
-
-# PHASE B: Xray OFF, UNBOUND OFF (Baseline)
-Write-Host "`n[PHASE B] Measuring Baseline (Xray OFF, UNBOUND OFF)..." -ForegroundColor Yellow
-$ReportData.Phases["PhaseB_XrayOFF_UnboundOFF"] = [ordered]@{
-    Description = "Baseline without VPN or UNBOUND bypass"
-    SystemState = Get-SystemState
-    Probes      = Probe-Targets
-}
-
-# PHASE C: Xray OFF, UNBOUND ON (Primary Proof Test)
-Write-Host "`n[PHASE C] Launching UNBOUND engine as Administrator..." -ForegroundColor Yellow
-# Run as Administrator via UAC Verb RunAs
-$unboundJob = Start-Process -FilePath $ExePath -ArgumentList "--cli --profile=`"$ProfileName`" --run-duration=25s" -Verb RunAs -PassThru
-
+$ReportData.Phases['Reference'] = Measure-WithoutEngine 'Initial system route; VPN state unverified'
+Read-Host 'Prepare the independent laboratory route manually, then press ENTER'
+$ReportData.Phases['Baseline'] = Measure-WithoutEngine 'Current system route; no UNBOUND engine detected'
+$unboundJob = Start-Process -FilePath $ExePath -ArgumentList "--cli --profile=`"$ProfileName`" --run-duration=45s" -Verb RunAs -PassThru
 Start-Sleep -Seconds 5
 $stateC = Get-SystemState
-Write-Host "  Engine Status: winws2 Active = $($stateC.WinwsActive), WinDivert = $($stateC.WinDivertState)"
-
-$ReportData.Phases["PhaseC_XrayOFF_UnboundON"] = [ordered]@{
-    Description = "UNBOUND desync bypass active without VPN"
+if ($unboundJob.HasExited -or -not $stateC.WinwsActive) { throw 'Engine startup not confirmed.' }
+$probes = Probe-Targets
+$after = Get-SystemState
+if ($unboundJob.HasExited -or $after.WinwsPIDs -ne $stateC.WinwsPIDs) { throw 'Engine changed during measurement.' }
+$ReportData.Phases['WithEngine'] = [ordered]@{
+    Description = 'Engine observed on current route; service functionality and attribution unverified'
     SystemState = $stateC
-    Probes      = Probe-Targets
+    Probes = $probes
 }
-
-Write-Host "  Waiting for UNBOUND process duration to finish..."
-$unboundJob | Wait-Process -Timeout 30 -ErrorAction SilentlyContinue
-
-# PHASE D: Xray OFF, UNBOUND OFF Post-Stop (Cleanup & Baseline Return)
-Start-Sleep -Seconds 3
-Write-Host "`n[PHASE D] Measuring Post-Stop Return to Baseline (Xray OFF, UNBOUND OFF)..." -ForegroundColor Yellow
-$stateD = Get-SystemState
-Write-Host "  Post-Stop Status: winws2 Active = $($stateD.WinwsActive), WinDivert = $($stateD.WinDivertState)"
-
-$ReportData.Phases["PhaseD_XrayOFF_UnboundOFF_PostStop"] = [ordered]@{
-    Description = "Return to baseline after UNBOUND stop & cleanup"
-    SystemState = $stateD
-    Probes      = Probe-Targets
-}
-
+if (-not $unboundJob.WaitForExit(60000) -or $unboundJob.ExitCode -ne 0) { throw 'Engine did not exit cleanly.' }
+$ReportData.Phases['PostStop'] = Measure-WithoutEngine 'Current route after process exit'
 $ReportData.EndTime = (Get-Date).ToString("o")
 
 # Save JSON Report
@@ -147,7 +131,4 @@ $jsonContent = $ReportData | ConvertTo-Json -Depth 5
 [System.IO.File]::WriteAllText($ReportPath, $jsonContent)
 
 Write-Host "`n----------------------------------------------------------" -ForegroundColor Green
-Write-Host " ✅ Validation complete! Report written to $ReportPath" -ForegroundColor Green
-Write-Host " ⚠️  ACTION REQUIRED: PLEASE RECONNECT XRAY VPN NOW!" -ForegroundColor Yellow
-Write-Host "----------------------------------------------------------" -ForegroundColor Green
-Read-Host "Press ENTER after Xray VPN is RECONNECTED to resume agent communication"
+Write-Host "Validation complete. Report written to $ReportPath" -ForegroundColor Green

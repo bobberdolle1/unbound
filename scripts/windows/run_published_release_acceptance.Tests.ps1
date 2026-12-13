@@ -18,7 +18,7 @@ Describe 'published release acceptance coordinator' {
     }
     It 'times out and terminates a command tree while retaining logs' {
         $bundle=$TestDrive; $commandDirectory=Join-Path $bundle 'commands-timeout'; New-Item -ItemType Directory $commandDirectory|Out-Null; $resultPath=Join-Path $bundle 'timeout-result.json'; $results=[ordered]@{commands=@()}
-        $record=Invoke-BoundedCommand 'hang' $env:ComSpec @('/d','/c','ping -n 30 127.0.0.1 > nul') 1
+        $record=Invoke-BoundedCommand 'hang' $env:ComSpec @('/d','/c','powershell.exe -NoProfile -Command Start-Sleep 30') 1
         $record.timed_out | Should Be $true; $record.cleanup_succeeded | Should Be $true; Test-Path $record.stdout | Should Be $true; Test-Path $record.stderr | Should Be $true
     }
     It 'routes every NetTCPIP diagnostic through the bounded wrapper' {

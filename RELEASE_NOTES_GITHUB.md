@@ -11,4 +11,6 @@ The current release policy publishes only:
 - `SHA256SUMS.txt`
 - `RELEASE_MANIFEST.json`
 
+The Windows `unbound-v<version>-windows-amd64-qa.zip` is a local engineering bundle. Never upload it or include its digest in either public manifest. Publish only the Windows ZIP listed above, with the standard CLI launchers.
+
 Linux is experimental and has no binary release asset unless that policy is intentionally changed. Release notes must state only the bounded, evidence-backed AutoTune vNext scope and must not claim full multi-host/video YouTube coverage or QUIC/UDP vNext evidence.

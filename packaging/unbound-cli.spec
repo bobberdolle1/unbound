@@ -50,7 +50,7 @@ fi
 /usr/bin/unbound
 /usr/bin/unbound-cli
 /usr/lib/systemd/system/unbound.service
-%license LICENSE engine/third_party/ZAPRET2_LICENSE.txt
+%license LICENSE engine/third_party/ZAPRET2_LICENSE.txt engine/third_party/GOLUA_LICENSE.txt
 %doc README.md CHANGELOG.md
 
 %changelog

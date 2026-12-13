@@ -16,14 +16,15 @@ if (-not (Test-Path $worker -PathType Leaf)) { throw "Worker missing: $worker" }
 $acceptanceRoot = Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'UnboundAcceptance'
 $bundle = Join-Path $acceptanceRoot "preflight-$(Get-Date -Format 'yyyyMMdd-HHmmss')-$([Guid]::NewGuid().ToString('N'))"
 New-Item -ItemType Directory -Force -Path $bundle | Out-Null
-$expectedHash = (Get-FileHash (Join-Path $CandidateDirectory 'Unbound.exe') -Algorithm SHA256).Hash.ToLower()
+. (Join-Path $PSScriptRoot 'windows_bundle_check.ps1')
+$expectedHash = (Assert-WindowsBundle $CandidateDirectory -QA -Commit $CandidateCommit).exe_sha256
 $arguments = @(
     '-NoProfile', '-ExecutionPolicy', 'Bypass',
-    '-File', $worker,
-    '-CandidateDirectory', $CandidateDirectory,
+    '-File', "`"$worker`"",
+    '-CandidateDirectory', "`"$CandidateDirectory`"",
     '-CandidateCommit', $CandidateCommit,
-    '-ArchivePath', $ArchivePath,
-    '-BundleDirectory', $bundle
+    '-ArchivePath', "`"$ArchivePath`"",
+    '-BundleDirectory', "`"$bundle`""
 )
 try {
     $process = Start-Process -FilePath powershell.exe -Verb RunAs -WorkingDirectory $CandidateDirectory -ArgumentList $arguments -PassThru -ErrorAction Stop

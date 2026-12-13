@@ -35,6 +35,8 @@ package() {
         "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
     install -Dm644 "engine/third_party/ZAPRET2_LICENSE.txt" \
         "${pkgdir}/usr/share/licenses/${pkgname}/ZAPRET2_LICENSE.txt"
+    install -Dm644 "engine/third_party/GOLUA_LICENSE.txt" \
+        "${pkgdir}/usr/share/licenses/${pkgname}/GOLUA_LICENSE.txt"
     install -Dm644 "README.md" \
         "${pkgdir}/usr/share/doc/${pkgname}/README.md"
 }

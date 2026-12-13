@@ -23,10 +23,16 @@ func verifyAdjacentBundle() error {
 	if err != nil {
 		return fmt.Errorf("resolve executable for package verification: %w", err)
 	}
-	root := filepath.Dir(executable)
+	return verifyDistribution(filepath.Dir(executable))
+}
+
+func verifyDistribution(root string) error {
 	manifest := filepath.Join(root, "BUNDLE_SHA256SUMS.txt")
-	if _, err := os.Stat(manifest); os.IsNotExist(err) {
-		return nil
+	if _, err := os.Lstat(manifest); os.IsNotExist(err) {
+		if _, candidateErr := os.Lstat(filepath.Join(root, "CANDIDATE.json")); os.IsNotExist(candidateErr) {
+			return nil
+		}
+		return fmt.Errorf("missing package manifest: %w", err)
 	} else if err != nil {
 		return fmt.Errorf("inspect package manifest: %w", err)
 	}
@@ -35,6 +41,13 @@ func verifyAdjacentBundle() error {
 
 func verifyBundleRoot(root string) error {
 	manifestPath := filepath.Join(root, "BUNDLE_SHA256SUMS.txt")
+	info, err := os.Lstat(manifestPath)
+	if err != nil {
+		return fmt.Errorf("inspect package manifest: %w", err)
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("package manifest must be a regular file")
+	}
 	file, err := os.Open(manifestPath)
 	if err != nil {
 		return fmt.Errorf("open package manifest: %w", err)
@@ -65,7 +78,6 @@ func verifyBundleRoot(root string) error {
 		return fmt.Errorf("package manifest is empty")
 	}
 
-	actual := make(map[string]struct{})
 	err = filepath.WalkDir(root, func(filename string, entry fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
@@ -101,26 +113,24 @@ func verifyBundleRoot(root string) error {
 		if actualHash != expectedHash {
 			return fmt.Errorf("package payload hash mismatch for %q", rel)
 		}
-		actual[rel] = struct{}{}
+		delete(expected, rel)
 		return nil
 	})
 	if err != nil {
 		return fmt.Errorf("verify package payload: %w", err)
 	}
 	for rel := range expected {
-		if _, found := actual[rel]; !found {
-			return fmt.Errorf("package payload missing %q", rel)
-		}
+		return fmt.Errorf("package payload missing %q", rel)
 	}
 	return nil
 }
 
 func safeBundlePath(raw string) (string, error) {
-	if strings.Contains(raw, "\\") || path.IsAbs(raw) {
+	if strings.ContainsAny(raw, "\\:\x00") || path.IsAbs(raw) {
 		return "", fmt.Errorf("unsafe package manifest path %q", raw)
 	}
 	clean := path.Clean(raw)
-	if clean == "." || clean == ".." || strings.HasPrefix(clean, "../") {
+	if clean != raw || clean == "." || clean == ".." || strings.HasPrefix(clean, "../") {
 		return "", fmt.Errorf("unsafe package manifest path %q", raw)
 	}
 	return clean, nil
