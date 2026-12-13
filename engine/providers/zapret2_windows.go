@@ -45,6 +45,8 @@ type Zapret2WindowsProvider struct {
 	logFilePath          string
 	engineReady          chan bool
 	commandFactory       func(string, ...string) *exec.Cmd
+	startWinDivert       func(*exec.Cmd, time.Duration) (func() error, error)
+	cleanupErr           error
 	pidAlive             func(int) bool
 	terminateProcess     func(*os.Process) error
 	stopTimeout          time.Duration
@@ -124,6 +126,7 @@ func NewZapret2WindowsProvider(binPath, luaDir, expectedEngineSHA256 string, deb
 		logFilePath:          logPath,
 		engineReady:          make(chan bool, 1),
 		commandFactory:       exec.Command,
+		startWinDivert:       StartWinDivert,
 		pidAlive:             isWindowsPIDAlive,
 		terminateProcess:     (*os.Process).Kill,
 		stopTimeout:          4 * time.Second,
@@ -296,8 +299,9 @@ func (e *Zapret2WindowsProvider) Start(ctx context.Context, profileName string) 
 		return err
 	}
 
-	if e.ownedPID > 0 && e.pidAlive(e.ownedPID) {
-		if e.status == StatusRunning && e.currentProfile == profileName {
+	// A dead PID does not imply the reaper has released the driver yet.
+	if e.cmd != nil {
+		if e.status == StatusRunning && e.currentProfile == profileName && e.pidAlive(e.ownedPID) {
 			e.mu.Unlock()
 			return nil
 		}
@@ -314,15 +318,6 @@ func (e *Zapret2WindowsProvider) Start(ctx context.Context, profileName string) 
 	}
 	e.killedManually = false
 
-	if e.ownedPID > 0 && e.pidAlive(e.ownedPID) {
-		if e.status == StatusRunning && e.currentProfile == profileName {
-			return nil
-		}
-		return fmt.Errorf("owned process PID %d is still alive while starting profile %q", e.ownedPID, profileName)
-	}
-	if e.cmd != nil || e.processDone != nil || e.ownedPID != 0 || e.currentProfile != "" {
-		e.setStoppedLocked("start-reconcile")
-	}
 	e.drainEngineReady()
 
 	winwsPath := filepath.Join(e.binPath, "winws2.exe")
@@ -364,10 +359,14 @@ func (e *Zapret2WindowsProvider) Start(ctx context.Context, profileName string) 
 	}
 
 	e.setStatusLocked(StatusStarting)
-	if err := cmd.Start(); err != nil {
+	cleanupDriver, err := e.startWinDivert(cmd, e.stopTimeout/2)
+	if err != nil {
+		_ = stdout.Close()
+		_ = stderr.Close()
 		e.setStatusLocked(StatusError)
 		return err
 	}
+	e.cleanupErr = nil
 	startedPID := cmd.Process.Pid
 	processDone := make(chan struct{})
 	e.cmd = cmd
@@ -401,9 +400,15 @@ func (e *Zapret2WindowsProvider) Start(ctx context.Context, profileName string) 
 		e.mu.Unlock()
 		waitErr := cmd.Wait()
 		wg.Wait()
+		cleanupErr := cleanupDriver()
 		e.mu.Lock()
 		defer e.mu.Unlock()
 		if e.cmd == cmd && e.ownedPID == pid && e.currentProfile == profileName {
+			if cleanupErr != nil {
+				e.cleanupErr = fmt.Errorf("WinDivert cleanup after winws2 PID %d: %w", pid, cleanupErr)
+				e.addLog("[ERROR] " + e.cleanupErr.Error())
+				WriteLog(e.cleanupErr.Error())
+			}
 			exitCode := 0
 			reason := "exited normally"
 			if waitErr != nil {
@@ -518,8 +523,9 @@ func (e *Zapret2WindowsProvider) stopLocked() error {
 	pid := e.ownedPID
 	if cmd == nil || cmd.Process == nil {
 		e.setStoppedLocked(operation)
+		err := e.cleanupErr
 		e.mu.Unlock()
-		return nil
+		return err
 	}
 	e.killedManually = true
 	e.drainEngineReady()
@@ -560,7 +566,7 @@ func (e *Zapret2WindowsProvider) stopLocked() error {
 		e.logFile = nil
 	}
 	e.logLifecycleLocked(operation, "exit")
-	return nil
+	return e.cleanupErr
 }
 
 func (e *Zapret2WindowsProvider) GetStatus() Status {

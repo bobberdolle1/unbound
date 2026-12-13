@@ -406,6 +406,9 @@ func newLifecycleTestProvider(t *testing.T, mode string) *lifecycleTestProvider 
 	provider.RegisterProfile("B", nil)
 	provider.checkPrivileges = func() (bool, error) { return true, nil }
 	provider.versionProbe = func(string) string { return "test engine" }
+	provider.startWinDivert = func(cmd *exec.Cmd, _ time.Duration) (func() error, error) {
+		return func() error { return nil }, cmd.Start()
+	}
 	provider.stopTimeout = 2 * time.Second
 	provider.commandFactory = func(_ string, _ ...string) *exec.Cmd {
 		fixture.mu.Lock()
@@ -651,6 +654,41 @@ func TestZapret2WindowsProviderDelayedStopOrdersNextStart(t *testing.T) {
 	requireStoppedChild(t, p, bPID)
 	if isWindowsPIDAlive(aPID) {
 		t.Fatal("A remained alive after successful Stop")
+	}
+}
+
+func TestZapret2WindowsProviderWinDivertCleanupFollowsExit(t *testing.T) {
+	for _, mode := range []string{"NORMAL", "UNEXPECTED_EXIT"} {
+		t.Run(mode, func(t *testing.T) {
+			p := newLifecycleTestProvider(t, mode)
+			cleanupFailure := errors.New("shared WinDivert driver")
+			calls := 0
+			p.startWinDivert = func(cmd *exec.Cmd, _ time.Duration) (func() error, error) {
+				return func() error {
+					calls++
+					if cmd.ProcessState == nil || !cmd.ProcessState.Exited() || isWindowsPIDAlive(cmd.Process.Pid) {
+						return errors.New("cleanup attempted before exit")
+					}
+					return cleanupFailure
+				}, cmd.Start()
+			}
+			if err := p.Start(t.Context(), "A"); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = p.Stop() })
+			if mode == "UNEXPECTED_EXIT" {
+				waitForProviderStopped(t, p, 2*time.Second)
+			}
+			if err := p.Stop(); !errors.Is(err, cleanupFailure) {
+				t.Fatalf("driver cleanup result was lost: %v", err)
+			}
+			if err := p.Stop(); !errors.Is(err, cleanupFailure) || calls != 1 {
+				t.Fatalf("repeated Stop returned %v after %d cleanup attempts", err, calls)
+			}
+			if !strings.Contains(strings.Join(p.GetLogs(), "\n"), cleanupFailure.Error()) {
+				t.Fatal("asynchronous driver cleanup failure was not logged")
+			}
+		})
 	}
 }
 
